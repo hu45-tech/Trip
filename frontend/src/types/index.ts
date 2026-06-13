@@ -72,6 +72,15 @@ export interface WeatherInfo {
   wind_power: string
 }
 
+export interface RouteInfo {
+  distance: number
+  duration: number
+  route_type: string
+  description: string
+  path?: Location[]
+  polyline?: string | null
+}
+
 export interface TimelineItem {
   start_time: string
   end_time: string
@@ -143,6 +152,9 @@ export interface TripFormData {
   daily_start_time?: string
   daily_end_time?: string
   max_attractions_per_day?: number
+  approved_plan_draft?: PlanDraft
+  user_plan_feedback?: string
+  accepted_plan_feedbacks?: string[]
 }
 
 export interface TripPlanResponse {
@@ -156,5 +168,27 @@ export interface TripPlanResponse {
 export interface TripPlanUpdateRequest {
   data: TripPlan
   note?: string
+}
+
+export interface PlanDraft {
+  request_summary: string
+  assumptions: string[]
+  required_sop: string[]
+  optional_tools: string[]
+  day_outline: string[]
+  risk_notes: string[]
+  plan_feedback_summary?: string
+}
+
+export interface PlanPreviewRequest {
+  trip_request: TripFormData
+  previous_plan_draft?: PlanDraft
+  user_feedback?: string
+}
+
+export interface PlanPreviewResponse {
+  success: boolean
+  message: string
+  data: PlanDraft
 }
 

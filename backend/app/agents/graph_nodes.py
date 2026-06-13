@@ -2,16 +2,25 @@
 
 from typing import Dict, Any, Literal
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from .graph_state import TripPlannerState
 from .tools import get_capability_tool
 from ..config import get_settings
+from ..db.session import SessionLocal
 from ..services.amap_service import get_amap_service
+from ..services.route_experience_service import (
+    build_postschedule_route_decision_points,
+    build_preplan_route_decision_points,
+    retrieve_route_experience_cards,
+    route_cards_to_evidence_facts,
+)
 from ..services.scheduler_service import ScheduleConfig, schedule_day_plan
+import hashlib
 import json
+import re
 
 
 def create_llm():
@@ -38,6 +47,13 @@ INFO_GATHERING_TOOL_NAMES = {
     "estimate_transit_time_tool",
 }
 
+REQUIRED_INFO_TOOL_BY_FLAG = {
+    "attractions_required": ("attractions_done", "search_attractions_tool"),
+    "weather_required": ("weather_done", "query_weather_tool"),
+    "hotels_required": ("hotels_done", "search_hotels_tool"),
+    "transit_required": ("transit_done", "estimate_transit_time_tool"),
+}
+
 
 class InfoGatheringDecision(BaseModel):
     """LLM-produced decision for the info-gathering agent."""
@@ -62,6 +78,8 @@ class InfoGatheringDecision(BaseModel):
 LOCAL_EVENT_HINTS = ("展", "演出", "音乐", "亲子", "活动", "show", "live", "event")
 LOW_TRANSIT_HINTS = ("顺路", "不折腾", "老人", "小孩", "带娃", "轻松", "少走路")
 NO_HOTEL_HINTS = ("无需住宿", "无须住宿", "不住宿", "当天往返")
+TRANSIT_MODE_HINTS = ("公共交通", "公交", "地铁", "巴士", "transit", "metro", "subway", "bus")
+TRANSIT_TOOL_HINTS = ("交通时间过滤", "交通测算", "通勤", "路线", "转场", "少走路")
 
 
 def _is_no_hotel_accommodation(accommodation: Any) -> bool:
@@ -83,17 +101,51 @@ def _request_wants_local_events(request: Any) -> bool:
         "concert",
         "family",
     )
-    preferences = " ".join(str(preference) for preference in (getattr(request, "preferences", []) or []))
-    free_text = str(getattr(request, "free_text_input", "") or "")
-    haystack = f"{preferences} {free_text}".lower()
+    haystack = " ".join(_iter_request_signal_texts(request)).lower()
     return any(keyword.lower() in haystack for keyword in trigger_hints)
+
+
+def _iter_plan_draft_texts(plan_draft: Any) -> list[str]:
+    if not plan_draft:
+        return []
+    fields = ("required_sop", "optional_tools", "day_outline", "assumptions", "risk_notes", "plan_feedback_summary")
+    texts: list[str] = []
+    for field in fields:
+        value = getattr(plan_draft, field, None)
+        if isinstance(value, list):
+            texts.extend(str(item) for item in value if str(item).strip())
+        elif value:
+            texts.append(str(value))
+    return texts
+
+
+def _iter_request_signal_texts(request: Any) -> list[str]:
+    texts = [
+        " ".join(str(preference) for preference in (getattr(request, "preferences", []) or [])),
+        str(getattr(request, "free_text_input", "") or ""),
+        str(getattr(request, "transportation", "") or ""),
+        str(getattr(request, "accommodation", "") or ""),
+    ]
+    texts.extend(str(item) for item in (getattr(request, "accepted_plan_feedbacks", []) or []))
+    texts.extend(_iter_plan_draft_texts(getattr(request, "approved_plan_draft", None)))
+    return [text for text in texts if text.strip()]
+
+
+def _request_wants_transit_evidence(request: Any) -> bool:
+    haystack = " ".join(_iter_request_signal_texts(request)).lower()
+    if any(keyword.lower() in haystack for keyword in (*LOW_TRANSIT_HINTS, *TRANSIT_MODE_HINTS, *TRANSIT_TOOL_HINTS)):
+        return True
+    max_walking_time = getattr(request, "max_walking_time", None)
+    try:
+        return max_walking_time is not None and int(max_walking_time) <= 20
+    except (TypeError, ValueError):
+        return False
 
 
 def _iter_local_event_signal_texts(state: TripPlannerState) -> list[str]:
     request = state["request"]
     texts = [
-        " ".join(str(preference) for preference in (getattr(request, "preferences", []) or [])),
-        str(getattr(request, "free_text_input", "") or ""),
+        *_iter_request_signal_texts(request),
         str(state.get("inferred_preferences") or ""),
         str(state.get("memory_summary") or ""),
     ]
@@ -190,7 +242,7 @@ def _default_sop_required(request: Any) -> dict[str, bool]:
         "weather_required": True,
         "attractions_required": True,
         "hotels_required": hotels_required,
-        "transit_required": False,
+        "transit_required": _request_wants_transit_evidence(request),
         "local_events_optional": local_events_optional,
     }
 
@@ -411,8 +463,7 @@ def _has_fixed_time_local_events(state: TripPlannerState) -> bool:
 
 def _derive_transit_required(state: TripPlannerState) -> bool:
     request = state["request"]
-    free_text = str(getattr(request, "free_text_input", "") or "")
-    if any(keyword in free_text for keyword in LOW_TRANSIT_HINTS):
+    if _request_wants_transit_evidence(request):
         return True
     if _has_fixed_time_local_events(state):
         return True
@@ -554,6 +605,490 @@ def _build_forced_exit_reason(state: TripPlannerState) -> str:
     return f"信息搜集达到循环上限 {loop_count}/{max_loops}，未完成项：{missing_text}，最近工具调用：{tool_text}。"
 
 
+def _request_to_working_trip(request: Any) -> dict[str, Any]:
+    fields = (
+        "city",
+        "start_date",
+        "end_date",
+        "travel_days",
+        "transportation",
+        "accommodation",
+        "preferences",
+        "free_text_input",
+        "max_budget",
+        "budget_per_day",
+        "daily_start_time",
+        "daily_end_time",
+        "max_walking_time",
+        "min_rest_time",
+        "max_attractions_per_day",
+        "avoid_rush_hour",
+    )
+    trip: dict[str, Any] = {}
+    for field in fields:
+        value = getattr(request, field, None)
+        if value is not None:
+            trip[field] = list(value) if field == "preferences" else value
+    return trip
+
+
+def _request_constraints(request: Any) -> dict[str, Any]:
+    fields = (
+        "max_budget",
+        "budget_per_day",
+        "daily_start_time",
+        "daily_end_time",
+        "max_walking_time",
+        "min_rest_time",
+        "max_attractions_per_day",
+        "avoid_rush_hour",
+    )
+    constraints: dict[str, Any] = {}
+    for field in fields:
+        value = getattr(request, field, None)
+        if value is not None:
+            constraints[field] = value
+    return constraints
+
+
+def _model_dump_jsonable(value: Any) -> Any:
+    if value is None:
+        return None
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if isinstance(value, dict):
+        return dict(value)
+    return value
+
+
+def _copy_evidence_facts(state: TripPlannerState) -> list[dict[str, Any]]:
+    facts = state.get("evidence_facts")
+    if facts is None:
+        facts = (state.get("working_context") or {}).get("evidence_facts") or []
+    return [dict(item) for item in facts if isinstance(item, dict)]
+
+
+def _copy_route_decision_points(state: TripPlannerState) -> list[dict[str, Any]]:
+    points = state.get("route_decision_points")
+    if points is None:
+        points = (state.get("working_context") or {}).get("route_decision_points") or []
+    return [dict(item) for item in points if isinstance(item, dict)]
+
+
+def _copy_route_experience_cards(state: TripPlannerState) -> list[dict[str, Any]]:
+    cards = state.get("route_experience_cards")
+    if cards is None:
+        cards = (state.get("working_context") or {}).get("route_experience_cards") or []
+    return [dict(item) for item in cards if isinstance(item, dict)]
+
+
+def _merge_route_experience_cards(existing: list[dict[str, Any]], new_cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {
+        str(item.get("card_id")): dict(item)
+        for item in existing
+        if isinstance(item, dict) and item.get("card_id")
+    }
+    for card in new_cards:
+        card_id = str(card.get("card_id") or "")
+        if not card_id:
+            continue
+        merged[card_id] = dict(card)
+    return list(merged.values())[-20:]
+
+
+def _merge_route_decision_points(existing: list[dict[str, Any]], new_points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for point in [*existing, *new_points]:
+        if not isinstance(point, dict):
+            continue
+        key = json.dumps(
+            {
+                "scenario": point.get("scenario"),
+                "day_index": point.get("day_index"),
+                "route_sequence": point.get("route_sequence") or [],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        merged[key] = dict(point)
+    return list(merged.values())[-20:]
+
+
+def _evidence_fact_id(tool_name: str, item: dict[str, Any], index: int, tool_input: dict[str, Any]) -> str:
+    if tool_name == "query_weather_tool":
+        natural_key = f"{tool_input.get('city', '')}:{item.get('date', index)}"
+    elif tool_name in {"search_attractions_tool", "search_hotels_tool", "search_local_events_tool"}:
+        natural_key = ":".join(
+            str(part)
+            for part in (
+                tool_input.get("city", ""),
+                item.get("poi_id") or item.get("id") or item.get("name") or index,
+                item.get("date", ""),
+                item.get("time_window", ""),
+            )
+        )
+    elif tool_name == "estimate_transit_time_tool":
+        natural_key = ":".join(
+            str(part)
+            for part in (
+                tool_input.get("city", ""),
+                item.get("origin_name") or index,
+                item.get("destination_name") or "",
+                item.get("duration_minutes") or "",
+            )
+        )
+    else:
+        natural_key = str(index)
+    digest = hashlib.sha1(
+        json.dumps(
+            {"tool": tool_name, "key": natural_key, "item": item},
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"{tool_name}:{digest}"
+
+
+def _build_evidence_fact_claim(tool_name: str, item: dict[str, Any]) -> str:
+    if tool_name == "query_weather_tool":
+        return (
+            f"Weather on {item.get('date', 'unknown date')}: "
+            f"day {item.get('day_weather', '')} {item.get('day_temp', '')}, "
+            f"night {item.get('night_weather', '')} {item.get('night_temp', '')}."
+        )
+    if tool_name == "search_attractions_tool":
+        return f"Attraction candidate {item.get('name', 'unknown')} at {item.get('address', '')}."
+    if tool_name == "search_hotels_tool":
+        return f"Hotel candidate {item.get('name', 'unknown')} at {item.get('address', '')}."
+    if tool_name == "search_local_events_tool":
+        return (
+            f"Optional local event {item.get('name', 'unknown')} on "
+            f"{item.get('date', 'unknown date')} {item.get('time_window', '')}."
+        )
+    if tool_name == "estimate_transit_time_tool":
+        return (
+            f"Transit from {item.get('origin_name', 'unknown')} to "
+            f"{item.get('destination_name', 'unknown')} takes "
+            f"{item.get('duration_minutes', 0)} minutes; decision={item.get('decision', 'unknown')}."
+        )
+    return str(item)
+
+
+def _build_evidence_fact_scope(tool_name: str, item: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, Any]:
+    city = tool_input.get("city")
+    if tool_name == "query_weather_tool":
+        return {"city": city, "date": item.get("date"), "date_range": tool_input.get("date_range")}
+    if tool_name in {"search_attractions_tool", "search_hotels_tool"}:
+        return {"city": city, "location": item.get("location"), "poi_id": item.get("poi_id") or item.get("id")}
+    if tool_name == "search_local_events_tool":
+        return {
+            "city": city,
+            "date": item.get("date"),
+            "time_window": item.get("time_window"),
+            "conflict_status": item.get("conflict_status"),
+        }
+    if tool_name == "estimate_transit_time_tool":
+        return {
+            "city": city,
+            "origin_name": item.get("origin_name"),
+            "destination_name": item.get("destination_name"),
+            "route_type": tool_input.get("route_type"),
+            "threshold_minutes": tool_input.get("threshold_minutes"),
+        }
+    return {"city": city}
+
+
+def _tool_result_to_evidence_facts(tool_result: dict[str, Any]) -> list[dict[str, Any]]:
+    tool_name = str(tool_result.get("tool_name") or "")
+    fact_config = {
+        "search_attractions_tool": ("attraction_candidate", ["candidate_pool", "itinerary_generation"]),
+        "query_weather_tool": ("weather_forecast", ["outdoor_feasibility", "daily_schedule"]),
+        "search_hotels_tool": ("hotel_candidate", ["accommodation_selection", "budget_estimation"]),
+        "search_local_events_tool": ("local_event_candidate", ["optional_enrichment", "time_window_check"]),
+        "estimate_transit_time_tool": ("transit_time", ["route_feasibility", "candidate_filtering"]),
+    }
+    if tool_name not in fact_config:
+        return []
+
+    fact_type, supports = fact_config[tool_name]
+    tool_input = dict(tool_result.get("tool_input") or {})
+    meta = dict(tool_result.get("meta") or {})
+    source = str(meta.get("source") or meta.get("provider") or "tool")
+    warning = tool_result.get("warning")
+    collected_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    facts: list[dict[str, Any]] = []
+    for index, item in enumerate(tool_result.get("items") or []):
+        if not isinstance(item, dict):
+            continue
+        subject = str(
+            item.get("name")
+            or item.get("date")
+            or f"{item.get('origin_name', '')}->{item.get('destination_name', '')}"
+            or f"{tool_name}-{index}"
+        )
+        facts.append(
+            {
+                "fact_id": _evidence_fact_id(tool_name, item, index, tool_input),
+                "fact_type": fact_type,
+                "source_tool": tool_name,
+                "source_type": "tool",
+                "source": source,
+                "subject": subject,
+                "claim": _build_evidence_fact_claim(tool_name, item),
+                "scope": _build_evidence_fact_scope(tool_name, item, tool_input),
+                "data": dict(item),
+                "confidence": 0.92 if bool(tool_result.get("success")) else 0.45,
+                "collected_at": collected_at,
+                "supports": list(supports),
+                "warning": warning,
+            }
+        )
+    return facts
+
+
+def _merge_evidence_facts(existing: list[dict[str, Any]], new_facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {
+        str(item.get("fact_id")): dict(item)
+        for item in existing
+        if isinstance(item, dict) and item.get("fact_id")
+    }
+    for fact in new_facts:
+        fact_id = str(fact.get("fact_id") or "")
+        if not fact_id:
+            continue
+        merged[fact_id] = dict(fact)
+    return list(merged.values())
+
+
+def _copy_decision_ledger(state: TripPlannerState) -> list[dict[str, Any]]:
+    ledger = state.get("decision_ledger")
+    if ledger is None:
+        ledger = (state.get("working_context") or {}).get("decision_ledger") or []
+    return [dict(item) for item in ledger if isinstance(item, dict)]
+
+
+def _new_decision_ledger_entry(
+    *,
+    decision_type: str,
+    node: str,
+    action: str,
+    subject: str,
+    reason: str,
+    outcome: str,
+    affected_items: list[str] | None = None,
+    evidence_fact_ids: list[str] | None = None,
+    inputs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    payload = {
+        "decision_type": decision_type,
+        "node": node,
+        "action": action,
+        "subject": subject,
+        "reason": reason,
+        "outcome": outcome,
+        "affected_items": list(affected_items or []),
+        "evidence_fact_ids": list(evidence_fact_ids or []),
+        "inputs": dict(inputs or {}),
+        "created_at": created_at,
+    }
+    digest = hashlib.sha1(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:12]
+    return {"ledger_id": f"decision:{digest}", **payload}
+
+
+def _append_decision_ledger(
+    state: TripPlannerState,
+    entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    ledger = _copy_decision_ledger(state)
+    ledger.extend(dict(entry) for entry in entries if isinstance(entry, dict))
+    return ledger[-100:]
+
+
+def _evidence_fact_ids_for_item(
+    evidence_facts: list[dict[str, Any]],
+    *,
+    source_tool: str,
+    item: dict[str, Any],
+) -> list[str]:
+    return [
+        str(fact.get("fact_id"))
+        for fact in evidence_facts
+        if isinstance(fact, dict)
+        and fact.get("source_tool") == source_tool
+        and isinstance(fact.get("data"), dict)
+        and fact.get("data") == item
+        and fact.get("fact_id")
+    ]
+
+
+def _build_working_context(
+    state: TripPlannerState,
+    *,
+    decision_event: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    request = state.get("request")
+    current = state.get("working_context") or {}
+    required = dict(state.get("sop_required") or {})
+    completed = dict(state.get("sop_completed") or {})
+    ready_for_planning = bool(state.get("ready_for_planning", False) or all_required_sop_completed(state))
+    warnings = [
+        str(item)
+        for item in list(current.get("warnings") or [])
+        if str(item).strip()
+    ]
+    for warning in (state.get("router_warning"), state.get("force_exit_reason")):
+        if warning and str(warning) not in warnings:
+            warnings.append(str(warning))
+    for record in state.get("tool_call_history") or []:
+        if not isinstance(record, dict):
+            continue
+        warning = record.get("warning")
+        if warning and str(warning) not in warnings:
+            warnings.append(str(warning))
+
+    decision_log = [
+        dict(item)
+        for item in list(current.get("decision_log") or [])
+        if isinstance(item, dict)
+    ]
+    if decision_event:
+        event = dict(decision_event)
+        event.setdefault("at", datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"))
+        event.setdefault("current_step", state.get("current_step"))
+        decision_log.append(event)
+
+    constraints = dict(state.get("base_constraints") or {})
+    if request:
+        constraints.update(_request_constraints(request))
+
+    return {
+        "trip": _request_to_working_trip(request) if request else {},
+        "constraints": constraints,
+        "confirmed_plan": _model_dump_jsonable(getattr(request, "approved_plan_draft", None)) if request else None,
+        "accepted_feedbacks": list(getattr(request, "accepted_plan_feedbacks", []) or []) if request else [],
+        "collection_status": {
+            "required": required,
+            "completed": completed,
+            "ready_for_planning": ready_for_planning,
+            "missing_steps": _missing_required_steps(state),
+        },
+        "gathered_context": _copy_gathered_context(state),
+        "evidence_facts": _copy_evidence_facts(state),
+        "route_decision_points": _copy_route_decision_points(state),
+        "route_experience_cards": _copy_route_experience_cards(state),
+        "decision_state": {
+            "current_step": state.get("current_step"),
+            "loop_count": int(state.get("loop_count", 0)),
+            "max_loops": int(state.get("max_loops", 5)),
+            "router_warning": state.get("router_warning"),
+            "forced_exit": bool(state.get("forced_exit", False)),
+            "force_exit_reason": state.get("force_exit_reason"),
+            "candidate_filter_notes": list(state.get("candidate_filter_notes") or []),
+            "last_agent_decision": dict(state.get("agent_output") or {}),
+        },
+        "decision_ledger": _copy_decision_ledger(state),
+        "decision_log": decision_log[-20:],
+        "warnings": warnings[-20:],
+    }
+
+
+def _attach_decision_ledger(
+    state: TripPlannerState,
+    result: dict[str, Any],
+    entries: list[dict[str, Any]],
+    *,
+    decision_event: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not entries:
+        return result
+    result["decision_ledger"] = _append_decision_ledger(state, entries)
+    next_state = {**state, **result}
+    result["working_context"] = _build_working_context(next_state, decision_event=decision_event)
+    return result
+
+
+def _compact_working_context_for_planner(working_context: dict[str, Any]) -> dict[str, Any]:
+    gathered_context = working_context.get("gathered_context") or {}
+    evidence_facts = [
+        item for item in (working_context.get("evidence_facts") or [])
+        if isinstance(item, dict)
+    ]
+    route_experience_cards = [
+        item for item in (working_context.get("route_experience_cards") or [])
+        if isinstance(item, dict)
+    ]
+    route_decision_points = [
+        item for item in (working_context.get("route_decision_points") or [])
+        if isinstance(item, dict)
+    ]
+    weather = gathered_context.get("weather")
+    weather_count = len(weather) if isinstance(weather, list) else int(bool(weather))
+    decision_state = dict(working_context.get("decision_state") or {})
+    decision_ledger = [
+        item for item in (working_context.get("decision_ledger") or [])
+        if isinstance(item, dict)
+    ]
+    return {
+        "trip": dict(working_context.get("trip") or {}),
+        "constraints": dict(working_context.get("constraints") or {}),
+        "confirmed_plan": working_context.get("confirmed_plan"),
+        "accepted_feedbacks": list(working_context.get("accepted_feedbacks") or []),
+        "collection_status": dict(working_context.get("collection_status") or {}),
+        "decision_state": decision_state,
+        "route_decision_points": route_decision_points[-6:],
+        "route_experience_cards": [
+            {
+                "card_id": item.get("card_id"),
+                "scenario": item.get("scenario"),
+                "route_pattern": item.get("route_pattern"),
+                "claim": item.get("claim"),
+                "risk_signals": item.get("risk_signals"),
+                "positive_signals": item.get("positive_signals"),
+                "confidence": item.get("confidence"),
+                "priority": "below_realtime_tool_evidence",
+            }
+            for item in route_experience_cards[-9:]
+        ],
+        "gathered_context_counts": {
+            "attractions": len(gathered_context.get("attractions") or []),
+            "weather": weather_count,
+            "hotels": len(gathered_context.get("hotels") or []),
+            "local_events": len(gathered_context.get("local_events") or []),
+            "transit_evidence": len(gathered_context.get("transit_evidence") or []),
+        },
+        "evidence_fact_counts": {
+            fact_type: sum(1 for item in evidence_facts if item.get("fact_type") == fact_type)
+            for fact_type in sorted({str(item.get("fact_type")) for item in evidence_facts if item.get("fact_type")})
+        },
+        "evidence_claims": [
+            {
+                "fact_type": item.get("fact_type"),
+                "subject": item.get("subject"),
+                "claim": item.get("claim"),
+                "supports": item.get("supports"),
+            }
+            for item in evidence_facts[:20]
+        ],
+        "recent_decisions": [
+            {
+                "decision_type": item.get("decision_type"),
+                "action": item.get("action"),
+                "subject": item.get("subject"),
+                "reason": item.get("reason"),
+                "outcome": item.get("outcome"),
+                "evidence_fact_ids": item.get("evidence_fact_ids"),
+            }
+            for item in decision_ledger[-10:]
+        ],
+        "warnings": list(working_context.get("warnings") or []),
+    }
+
+
 def _build_local_events_diagnostic(state: TripPlannerState) -> dict[str, Any]:
     context = state.get("gathered_context") or {}
     local_events = [item for item in (context.get("local_events") or []) if isinstance(item, dict)]
@@ -593,6 +1128,9 @@ def _build_local_events_diagnostic(state: TripPlannerState) -> dict[str, Any]:
 def build_agent_diagnostics(state: TripPlannerState) -> dict[str, Any]:
     """Build a public diagnostics snapshot from existing graph runtime state."""
     context = state.get("gathered_context") or {}
+    request = state.get("request")
+    approved_plan_draft = getattr(request, "approved_plan_draft", None) if request else None
+    working_context = _build_working_context(state)
     transit_evidence = [
         item for item in (context.get("transit_evidence") or []) if isinstance(item, dict)
     ]
@@ -618,10 +1156,27 @@ def build_agent_diagnostics(state: TripPlannerState) -> dict[str, Any]:
         "forced_exit": bool(state.get("forced_exit", False)),
         "force_exit_reason": state.get("force_exit_reason"),
         "candidate_filter_notes": list(state.get("candidate_filter_notes") or []),
+        "evidence_facts": _copy_evidence_facts(state),
+        "route_decision_points": _copy_route_decision_points(state),
+        "route_experience_cards": _copy_route_experience_cards(state),
+        "decision_ledger": _copy_decision_ledger(state),
         "transit_filtered_candidates": filtered_by_transit,
         "local_events": _build_local_events_diagnostic(state),
+        "info_gathering_policy": {
+            "base_required_tools": ["search_attractions_tool", "query_weather_tool"],
+            "conditional_required_tools": [
+                tool_name
+                for required_key, (_completed_key, tool_name) in REQUIRED_INFO_TOOL_BY_FLAG.items()
+                if (state.get("sop_required") or {}).get(required_key)
+            ],
+            "preview_required_sop": list(getattr(approved_plan_draft, "required_sop", []) or []),
+            "preview_optional_tools": list(getattr(approved_plan_draft, "optional_tools", []) or []),
+            "accepted_plan_feedbacks": list(getattr(request, "accepted_plan_feedbacks", []) or []) if request else [],
+            "last_agent_decision": dict(state.get("agent_output") or {}),
+        },
         "context_summary": state.get("context_summary") or "",
         "ready_for_planning": bool(state.get("ready_for_planning", False)),
+        "working_context": working_context,
     }
 
 
@@ -687,10 +1242,11 @@ def init_info_gathering_node(state: TripPlannerState) -> Dict[str, Any]:
             "sop_required": sop_required,
         }
     )
-    return {
+    result = {
         "sop_required": sop_required,
         "sop_completed": state.get("sop_completed") or _default_sop_completed(),
         "gathered_context": gathered_context,
+        "evidence_facts": _copy_evidence_facts(state),
         "context_summary": state.get("context_summary") or "",
         "last_tool_result": state.get("last_tool_result"),
         "tool_call_history": list(state.get("tool_call_history") or []),
@@ -706,6 +1262,12 @@ def init_info_gathering_node(state: TripPlannerState) -> Dict[str, Any]:
         "base_constraints": state.get("base_constraints", {}),
         "current_step": "info_gathering_initialized",
     }
+    next_state = {**state, **result}
+    result["working_context"] = _build_working_context(
+        next_state,
+        decision_event={"kind": "context_initialized"},
+    )
+    return result
 
 
 def _build_info_gathering_node_result(
@@ -726,11 +1288,42 @@ def _build_info_gathering_node_result(
         "ready_for_planning": ready,
         "checklist_update": _default_checklist_update(state),
     }
-    return {
+    result = {
         "agent_output": output,
         "ready_for_planning": ready,
         "current_step": "info_gathering_decided",
     }
+    if safe_tool_name:
+        result["decision_ledger"] = _append_decision_ledger(
+            state,
+            [
+                _new_decision_ledger_entry(
+                    decision_type="tool_call_decision",
+                    node="info_gathering_agent",
+                    action="call_tool",
+                    subject=safe_tool_name,
+                    reason=reasoning_summary,
+                    outcome="selected",
+                    affected_items=[safe_tool_name],
+                    inputs={
+                        "tool_input": output["tool_input"],
+                        "sop_required": dict(state.get("sop_required") or {}),
+                        "sop_completed": dict(state.get("sop_completed") or {}),
+                    },
+                )
+            ],
+        )
+    next_state = {**state, **result}
+    result["working_context"] = _build_working_context(
+        next_state,
+        decision_event={
+            "kind": "info_gathering_decision",
+            "action": action,
+            "tool_name": safe_tool_name,
+            "ready_for_planning": ready,
+        },
+    )
+    return result
 
 
 def _failed_info_tool_names(state: TripPlannerState) -> set[str]:
@@ -823,6 +1416,12 @@ def _build_info_gathering_decision_prompt(state: TripPlannerState) -> list[Any]:
         "free_text_input": getattr(request, "free_text_input", "") or "",
         "daily_start_time": getattr(request, "daily_start_time", None),
         "daily_end_time": getattr(request, "daily_end_time", None),
+        "approved_plan_draft": (
+            request.approved_plan_draft.model_dump()
+            if getattr(request, "approved_plan_draft", None)
+            else None
+        ),
+        "accepted_plan_feedbacks": list(getattr(request, "accepted_plan_feedbacks", []) or []),
     }
     system_prompt = """You are the info-gathering decision agent for a trip planner.
 Decide the next information-gathering action only. Do not answer the user, do not plan the trip, and do not invent tool results.
@@ -907,6 +1506,27 @@ def _call_info_gathering_llm(state: TripPlannerState) -> InfoGatheringDecision:
     return InfoGatheringDecision.model_validate(payload)
 
 
+def _missing_required_tool_names(state: TripPlannerState) -> set[str]:
+    required = state.get("sop_required") or {}
+    completed = state.get("sop_completed") or {}
+    missing_tools: set[str] = set()
+    for required_key, (completed_key, tool_name) in REQUIRED_INFO_TOOL_BY_FLAG.items():
+        if required.get(required_key) and not completed.get(completed_key):
+            missing_tools.add(tool_name)
+    return missing_tools
+
+
+def _optional_info_tool_allowed(state: TripPlannerState, tool_name: str | None) -> bool:
+    if tool_name == "search_local_events_tool":
+        failed_tools = _failed_info_tool_names(state)
+        return tool_name not in failed_tools and _should_search_local_events(state)
+    if tool_name == "estimate_transit_time_tool":
+        context = state.get("gathered_context") or {}
+        failed_tools = _failed_info_tool_names(state)
+        return tool_name not in failed_tools and not context.get("transit_evidence")
+    return False
+
+
 def _sanitize_info_gathering_decision(
     state: TripPlannerState,
     decision: InfoGatheringDecision,
@@ -915,6 +1535,7 @@ def _sanitize_info_gathering_decision(
     fallback_output = fallback.get("agent_output") or {}
     fallback_action = fallback_output.get("action")
     fallback_tool = fallback_output.get("tool_name")
+    missing_required_tools = _missing_required_tool_names(state)
 
     if decision.action == "call_tool" and decision.tool_name not in INFO_GATHERING_TOOL_NAMES:
         return fallback
@@ -923,11 +1544,12 @@ def _sanitize_info_gathering_decision(
     if decision.action == "continue" and _missing_required_steps(state):
         return fallback
 
-    if fallback_action == "call_tool" and decision.tool_name != fallback_tool:
-        return fallback
-    if fallback_action != "call_tool" and decision.action == "call_tool":
-        return fallback
-    if fallback_action == "submit_context" and decision.action != "submit_context":
+    if missing_required_tools:
+        if decision.action != "call_tool" or decision.tool_name not in missing_required_tools:
+            return fallback
+        if fallback_action == "call_tool" and fallback_tool in missing_required_tools and decision.tool_name != fallback_tool:
+            return fallback
+    elif decision.action == "call_tool" and not _optional_info_tool_allowed(state, decision.tool_name):
         return fallback
 
     return _build_info_gathering_node_result(
@@ -1062,8 +1684,14 @@ def _merge_tool_result_into_state(
     tool_name = str(tool_result.get("tool_name") or "")
     items = [item for item in list(tool_result.get("items") or []) if isinstance(item, dict)]
     gathered_context = _copy_gathered_context(state)
+    new_evidence_facts = _tool_result_to_evidence_facts(tool_result)
+    evidence_facts = _merge_evidence_facts(
+        _copy_evidence_facts(state),
+        new_evidence_facts,
+    )
     sop_completed = dict(state.get("sop_completed") or _default_sop_completed())
     candidate_filter_notes = list(state.get("candidate_filter_notes") or [])
+    decision_ledger_entries: list[dict[str, Any]] = []
     legacy_updates: dict[str, Any] = {}
 
     if tool_name == "search_attractions_tool":
@@ -1087,6 +1715,29 @@ def _merge_tool_result_into_state(
         for item in items:
             if item.get("decision") != "drop_candidate":
                 continue
+            destination = str(item.get("destination_name") or "unknown")
+            decision_ledger_entries.append(
+                _new_decision_ledger_entry(
+                    decision_type="candidate_filter_decision",
+                    node="merge_tool_result",
+                    action="drop_candidate",
+                    subject=destination,
+                    reason=str(item.get("reason") or "Transit evidence marked this candidate as risky."),
+                    outcome="dropped_from_same_day_candidates",
+                    affected_items=[destination],
+                    evidence_fact_ids=_evidence_fact_ids_for_item(
+                        new_evidence_facts,
+                        source_tool=tool_name,
+                        item=item,
+                    ),
+                    inputs={
+                        "origin_name": item.get("origin_name"),
+                        "destination_name": item.get("destination_name"),
+                        "duration_minutes": item.get("duration_minutes"),
+                        "decision": item.get("decision"),
+                    },
+                )
+            )
             candidate_filter_notes.append(
                 f"{item.get('origin_name') or 'unknown'} -> {item.get('destination_name') or 'unknown'} 通勤 {item.get('duration_minutes') or 0} 分钟，建议从同日候选中剔除。"
             )
@@ -1095,6 +1746,7 @@ def _merge_tool_result_into_state(
     next_state = {
         **state,
         "gathered_context": gathered_context,
+        "evidence_facts": evidence_facts,
         "sop_completed": sop_completed,
         "candidate_filter_notes": candidate_filter_notes,
         "sop_required": sop_required,
@@ -1104,13 +1756,19 @@ def _merge_tool_result_into_state(
         **next_state,
         "context_summary": _build_context_summary(next_state),
     }
-    return {
+    tool_history = (
+        _append_tool_history_from_result(state, tool_result)
+        if tool_result
+        else list(state.get("tool_call_history") or [])
+    )
+    result = {
         **legacy_updates,
         "gathered_context": gathered_context,
+        "evidence_facts": evidence_facts,
         "sop_completed": sop_completed,
         "sop_required": next_state["sop_required"],
         "candidate_filter_notes": candidate_filter_notes,
-        "tool_call_history": _append_tool_history_from_result(state, tool_result) if tool_result else list(state.get("tool_call_history") or []),
+        "tool_call_history": tool_history,
         "context_summary": next_state["context_summary"],
         "ready_for_planning": all_required_sop_completed(next_state),
         "loop_count": int(state.get("loop_count", 0)) + (1 if increment_loop and tool_result else 0),
@@ -1118,6 +1776,21 @@ def _merge_tool_result_into_state(
         "router_warning": None,
         "current_step": "tool_result_merged",
     }
+    if decision_ledger_entries:
+        result["decision_ledger"] = _append_decision_ledger(next_state, decision_ledger_entries)
+    next_state = {**next_state, **result}
+    result["working_context"] = _build_working_context(
+        next_state,
+        decision_event={
+            "kind": "tool_result",
+            "tool_name": tool_name,
+            "success": bool(tool_result.get("success")),
+            "result_count": len(items),
+            "warning": tool_result.get("warning"),
+            "reason": tool_result.get("reason"),
+        },
+    )
+    return result
 
 
 def merge_tool_result_node(state: TripPlannerState) -> Dict[str, Any]:
@@ -1161,6 +1834,21 @@ def sop_bootstrap_node(state: TripPlannerState) -> Dict[str, Any]:
 
     working_state: dict[str, Any] = dict(state)
     for tool_name, failure_text, reason in tool_specs:
+        working_state["decision_ledger"] = _append_decision_ledger(
+            working_state,
+            [
+                _new_decision_ledger_entry(
+                    decision_type="tool_call_decision",
+                    node="sop_bootstrap",
+                    action="call_tool",
+                    subject=tool_name,
+                    reason=reason,
+                    outcome="selected",
+                    affected_items=[tool_name],
+                    inputs={"tool_input": _tool_input_for_step(tool_name, working_state)},
+                )
+            ],
+        )
         tool_result = _execute_capability_tool(
             working_state,
             tool_name=tool_name,
@@ -1174,11 +1862,13 @@ def sop_bootstrap_node(state: TripPlannerState) -> Dict[str, Any]:
         )
         working_state.update(merged)
 
-    return {
+    result = {
         "attractions_data": working_state.get("attractions_data"),
         "weather_data": working_state.get("weather_data"),
         "hotel_data": working_state.get("hotel_data"),
         "gathered_context": working_state.get("gathered_context"),
+        "evidence_facts": working_state.get("evidence_facts"),
+        "decision_ledger": working_state.get("decision_ledger"),
         "sop_completed": working_state.get("sop_completed"),
         "sop_required": working_state.get("sop_required"),
         "candidate_filter_notes": working_state.get("candidate_filter_notes"),
@@ -1189,22 +1879,38 @@ def sop_bootstrap_node(state: TripPlannerState) -> Dict[str, Any]:
         "router_warning": None,
         "current_step": "sop_bootstrapped",
     }
+    final_state = {**working_state, **result}
+    result["working_context"] = _build_working_context(
+        final_state,
+        decision_event={
+            "kind": "sop_bootstrap_completed",
+            "tool_count": len(tool_specs),
+            "ready_for_planning": bool(result.get("ready_for_planning")),
+        },
+    )
+    return result
 
 
 def router_warning_node(state: TripPlannerState) -> Dict[str, Any]:
     """Inject a corrective warning and send the flow back to the agent loop."""
     warning = state.get("router_warning") or _build_router_warning_message(state)
-    return {
+    result = {
         "router_warning": warning,
         "context_summary": _build_context_summary({**state, "router_warning": warning}),
         "current_step": "router_warning",
     }
+    next_state = {**state, **result}
+    result["working_context"] = _build_working_context(
+        next_state,
+        decision_event={"kind": "router_warning", "warning": warning},
+    )
+    return result
 
 
 def forced_exit_with_best_effort_node(state: TripPlannerState) -> Dict[str, Any]:
     """Stop the loop after max retries and continue with the best available context."""
     reason = state.get("force_exit_reason") or _build_forced_exit_reason(state)
-    return {
+    result = {
         "forced_exit": True,
         "force_exit_reason": reason,
         "ready_for_planning": True,
@@ -1217,6 +1923,149 @@ def forced_exit_with_best_effort_node(state: TripPlannerState) -> Dict[str, Any]
         ),
         "current_step": "forced_exit_with_best_effort",
     }
+    next_state = {**state, **result}
+    result["working_context"] = _build_working_context(
+        next_state,
+        decision_event={"kind": "forced_exit", "reason": reason},
+    )
+    return result
+
+
+def _run_route_experience_jit_node(
+    state: TripPlannerState,
+    *,
+    node_name: str,
+    decision_points: list[dict[str, Any]],
+    current_step: str,
+) -> dict[str, Any]:
+    points = [dict(item) for item in decision_points[:3] if isinstance(item, dict)]
+    warnings: list[str] = []
+    retrieved_cards: list[dict[str, Any]] = []
+    retrieved_facts: list[dict[str, Any]] = []
+    ledger_entries: list[dict[str, Any]] = []
+
+    if points:
+        db = SessionLocal()
+        try:
+            for point in points:
+                scenario = str(point.get("scenario") or "route_experience")
+                try:
+                    cards = retrieve_route_experience_cards(db, point, limit=3)
+                    facts = route_cards_to_evidence_facts(cards, point)
+                    retrieved_cards.extend(cards)
+                    retrieved_facts.extend(facts)
+                    ledger_entries.append(
+                        _new_decision_ledger_entry(
+                            decision_type="route_experience_retrieval_decision",
+                            node=node_name,
+                            action="jit_retrieve",
+                            subject=scenario,
+                            reason=str(point.get("reason") or "Route decision point needs experience retrieval."),
+                            outcome=f"hit:{len(cards)}" if cards else "empty",
+                            affected_items=[str(card.get("card_id")) for card in cards if card.get("card_id")],
+                            evidence_fact_ids=[str(fact.get("fact_id")) for fact in facts if fact.get("fact_id")],
+                            inputs={
+                                "decision_point": point,
+                                "limit": 3,
+                                "priority_rule": "realtime_tool_evidence_over_route_experience",
+                            },
+                        )
+                    )
+                except Exception as exc:
+                    warning = f"{node_name} failed for {scenario}: {exc}"
+                    warnings.append(warning)
+                    ledger_entries.append(
+                        _new_decision_ledger_entry(
+                            decision_type="route_experience_retrieval_decision",
+                            node=node_name,
+                            action="jit_retrieve",
+                            subject=scenario,
+                            reason=str(point.get("reason") or "Route decision point needs experience retrieval."),
+                            outcome="failed",
+                            inputs={
+                                "decision_point": point,
+                                "limit": 3,
+                                "warning": warning,
+                                "priority_rule": "realtime_tool_evidence_over_route_experience",
+                            },
+                        )
+                    )
+        finally:
+            db.close()
+
+    evidence_facts = _merge_evidence_facts(_copy_evidence_facts(state), retrieved_facts)
+    route_experience_cards = _merge_route_experience_cards(
+        _copy_route_experience_cards(state),
+        retrieved_cards,
+    )
+    route_decision_points = _merge_route_decision_points(
+        _copy_route_decision_points(state),
+        points,
+    )
+    current_working_context = dict(state.get("working_context") or {})
+    if warnings:
+        current_working_context["warnings"] = [
+            *list(current_working_context.get("warnings") or []),
+            *warnings,
+        ]
+
+    result: dict[str, Any] = {
+        "route_decision_points": route_decision_points,
+        "route_experience_cards": route_experience_cards,
+        "evidence_facts": evidence_facts,
+        "current_step": current_step,
+    }
+    if ledger_entries:
+        result["decision_ledger"] = _append_decision_ledger(
+            {**state, "working_context": current_working_context},
+            ledger_entries,
+        )
+
+    next_state = {**state, "working_context": current_working_context, **result}
+    result["working_context"] = _build_working_context(
+        next_state,
+        decision_event={
+            "kind": node_name,
+            "decision_points": len(points),
+            "route_experience_cards": len(retrieved_cards),
+            "route_experience_facts": len(retrieved_facts),
+            "warnings": warnings,
+        },
+    )
+    return result
+
+
+def route_experience_preplan_node(state: TripPlannerState) -> Dict[str, Any]:
+    """Run rule-based Route Experience JIT retrieval before plan generation."""
+    print("[GRAPH] retrieving pre-plan route experience...")
+    points = build_preplan_route_decision_points(
+        state["request"],
+        state.get("gathered_context") or {},
+        max_points=3,
+    )
+    return _run_route_experience_jit_node(
+        state,
+        node_name="route_experience_preplan",
+        decision_points=points,
+        current_step="route_experience_preplan_done",
+    )
+
+
+def route_experience_postschedule_node(state: TripPlannerState) -> Dict[str, Any]:
+    """Run rule-based Route Experience JIT retrieval after schedule generation."""
+    print("[GRAPH] retrieving post-schedule route experience...")
+    points = build_postschedule_route_decision_points(
+        state["request"],
+        state.get("final_plan") if isinstance(state.get("final_plan"), dict) else None,
+        state.get("gathered_context") or {},
+        max_points=3,
+    )
+    return _run_route_experience_jit_node(
+        state,
+        node_name="route_experience_postschedule",
+        decision_points=points,
+        current_step="route_experience_postschedule_done",
+    )
 
 
 def plan_trip_node(state: TripPlannerState) -> Dict[str, Any]:
@@ -1224,12 +2073,34 @@ def plan_trip_node(state: TripPlannerState) -> Dict[str, Any]:
     print("[GRAPH] 正在生成行程计划...")
     
     request = state["request"]
-    gathered_context = _copy_gathered_context(state)
+    planning_state = {**state, "current_step": "planning_context_prepared"}
+    working_context = _build_working_context(
+        planning_state,
+        decision_event={"kind": "planning_context_prepared"},
+    )
+    planning_state["working_context"] = working_context
+    trip_context = dict(working_context.get("trip") or {})
+    gathered_context = _copy_gathered_context(
+        {"gathered_context": working_context.get("gathered_context") or state.get("gathered_context")}
+    )
+    planner_working_context_data = json.dumps(
+        _compact_working_context_for_planner(working_context),
+        ensure_ascii=False,
+        indent=2,
+    )
     context_summary = state.get("context_summary", "")
     attractions_data = state.get("attractions_data", "")
     weather_data = state.get("weather_data", "")
     hotel_data = state.get("hotel_data", "")
     inferred_preferences = state.get("inferred_preferences", "")
+    city = trip_context.get("city", request.city)
+    start_date = trip_context.get("start_date", request.start_date)
+    end_date = trip_context.get("end_date", request.end_date)
+    travel_days = trip_context.get("travel_days", request.travel_days)
+    transportation = trip_context.get("transportation", request.transportation)
+    accommodation = trip_context.get("accommodation", request.accommodation)
+    preferences = list(trip_context.get("preferences") or request.preferences or [])
+    free_text_input = str(trip_context.get("free_text_input") or getattr(request, "free_text_input", "") or "")
 
     planning_attractions, planning_local_events = _filter_planning_candidates(
         state,
@@ -1254,9 +2125,20 @@ def plan_trip_node(state: TripPlannerState) -> Dict[str, Any]:
     local_events_data = json.dumps(planner_local_events, ensure_ascii=False, indent=2)
     transit_evidence_data = json.dumps(gathered_context.get("transit_evidence") or [], ensure_ascii=False, indent=2)
     candidate_filter_notes_data = json.dumps(state.get("candidate_filter_notes") or [], ensure_ascii=False, indent=2)
+    confirmed_plan = working_context.get("confirmed_plan")
+    approved_plan_draft_data = (
+        json.dumps(confirmed_plan, ensure_ascii=False, indent=2)
+        if confirmed_plan
+        else "无"
+    )
+    accepted_plan_feedbacks_data = json.dumps(
+        list(working_context.get("accepted_feedbacks") or []),
+        ensure_ascii=False,
+        indent=2,
+    )
     hotel_requirement_text = (
         "本次不住宿：不要推荐酒店，所有 day.hotel 必须为 null，budget.total_hotels 必须为 0。"
-        if _is_no_hotel_accommodation(request.accommodation)
+        if _is_no_hotel_accommodation(accommodation)
         else "本次需要住宿：每天推荐一个具体酒店，酒店类型必须匹配住宿偏好。"
     )
     
@@ -1318,15 +2200,18 @@ def plan_trip_node(state: TripPlannerState) -> Dict[str, Any]:
 """
     
     # 构建用户查询
-    user_query = f"""请根据以下信息生成{request.city}的{request.travel_days}天旅行计划:
+    user_query = f"""Generate a {travel_days}-day trip plan for {city}. Treat WorkingContext as the source of truth.
 
 **基本信息:**
-- 城市: {request.city}
-- 日期: {request.start_date} 至 {request.end_date}
-- 天数: {request.travel_days}天
-- 交通方式: {request.transportation}
-- 住宿: {request.accommodation}
-- 偏好: {', '.join(request.preferences) if request.preferences else '无'}
+- 城市: {city}
+- 日期: {start_date} 至 {end_date}
+- 天数: {travel_days}天
+- 交通方式: {transportation}
+- 住宿: {accommodation}
+- 偏好: {', '.join(preferences) if preferences else '无'}
+
+**WorkingContext snapshot:**
+{planner_working_context_data}
 
 **住宿规则:**
 {hotel_requirement_text}
@@ -1351,18 +2236,34 @@ def plan_trip_node(state: TripPlannerState) -> Dict[str, Any]:
 
 **Candidate filter notes:**
 {candidate_filter_notes_data}
+
+**用户已确认的规划方向（Plan Preview）:**
+{approved_plan_draft_data}
+
+**用户确认前提交的修改意见:**
+{accepted_plan_feedbacks_data}
 """
 
     user_query += (
         "\n**Local event usage rule:** treat local events as optional surprise candidates only. "
         "Prefer items where conflict_status is not conflicting, and do not let local events replace the core attraction plan."
     )
+    user_query += (
+        "\n**Plan Preview usage rule:** 用户已确认的规划方向需要优先遵守；"
+        "若真实工具结果与确认草案冲突，以真实工具结果为准，并在整体建议中解释调整原因。"
+    )
+
+    user_query += (
+        "\n**Route Experience usage rule:** Route Experience Evidence is low-priority route memory only. "
+        "Use it for sequencing, fatigue, rainy-day alternatives, and same-area grouping, but never let it override "
+        "real-time tool EvidenceFacts for weather, POIs, hotels, local events, or transit times."
+    )
 
     if inferred_preferences:
         user_query += f"\n\n**历史偏好摘要（仅供参考，本次明确输入优先）:**\n{inferred_preferences}"
     
-    if request.free_text_input:
-        user_query += f"\n**额外要求:** {request.free_text_input}"
+    if free_text_input:
+        user_query += f"\n**额外要求:** {free_text_input}"
     
     # 调用LLM
     messages = [
@@ -1375,10 +2276,18 @@ def plan_trip_node(state: TripPlannerState) -> Dict[str, Any]:
     
     print(f"[GRAPH] 行程规划完成: {len(final_plan_raw)} 字符")
     
-    return {
+    result = {
         "final_plan_raw": final_plan_raw,
         "current_step": "trip_planned"
     }
+    result["working_context"] = _build_working_context(
+        {**planning_state, **result},
+        decision_event={
+            "kind": "trip_planned",
+            "raw_chars": len(final_plan_raw),
+        },
+    )
+    return result
 
 
 def error_handler_node(state: TripPlannerState) -> Dict[str, Any]:
@@ -1439,8 +2348,15 @@ def parse_plan_node(state: TripPlannerState) -> Dict[str, Any]:
             raise ValueError("响应中未找到 JSON 数据")
         
         # 解析 JSON
-        source_weather = (state.get("gathered_context") or {}).get("weather")
-        final_plan = normalize_trip_plan_payload(json.loads(json_str), state["request"], source_weather)
+        gathered_context = state.get("gathered_context") or {}
+        source_weather = gathered_context.get("weather")
+        source_attractions = gathered_context.get("attractions")
+        final_plan = normalize_trip_plan_payload(
+            json.loads(json_str),
+            state["request"],
+            source_weather,
+            source_attractions,
+        )
         
         print(f"[GRAPH] 解析成功: {final_plan.get('city', 'Unknown')} {len(final_plan.get('days', []))}天行程")
         
@@ -1473,8 +2389,10 @@ def schedule_plan_node(state: TripPlannerState) -> Dict[str, Any]:
             "current_step": "schedule_skipped"
         }
 
-    source_weather = (state.get("gathered_context") or {}).get("weather")
-    final_plan = normalize_trip_plan_payload(final_plan, request, source_weather)
+    gathered_context = state.get("gathered_context") or {}
+    source_weather = gathered_context.get("weather")
+    source_attractions = gathered_context.get("attractions")
+    final_plan = normalize_trip_plan_payload(final_plan, request, source_weather, source_attractions)
     schedule_retry_count = state.get("schedule_retry_count", 0)
     requested_indexes = state.get("days_to_reschedule")
 
@@ -1556,9 +2474,11 @@ def schedule_plan_node(state: TripPlannerState) -> Dict[str, Any]:
     else:
         print("[SCHEDULE] 排程完成，无告警")
 
-    source_weather = (state.get("gathered_context") or {}).get("weather")
-    final_plan = normalize_trip_plan_payload(final_plan, request, source_weather)
-    return {
+    gathered_context = state.get("gathered_context") or {}
+    source_weather = gathered_context.get("weather")
+    source_attractions = gathered_context.get("attractions")
+    final_plan = normalize_trip_plan_payload(final_plan, request, source_weather, source_attractions)
+    result = {
         "final_plan": final_plan,
         "schedule_applied": not schedule_failed,
         "schedule_retry_count": schedule_retry_count,
@@ -1566,6 +2486,38 @@ def schedule_plan_node(state: TripPlannerState) -> Dict[str, Any]:
         "days_to_reschedule": None,
         "current_step": "plan_scheduled"
     }
+    return _attach_decision_ledger(
+        state,
+        result,
+        [
+            _new_decision_ledger_entry(
+                decision_type="schedule_adjustment_decision",
+                node="schedule_plan",
+                action="reschedule_days" if requested_indexes else "schedule_days",
+                subject="itinerary_timeline",
+                reason=(
+                    "Reschedule patched days after plan repair."
+                    if requested_indexes
+                    else "Generate executable daily timeline within the current constraints."
+                ),
+                outcome="applied" if not schedule_failed else "partially_failed",
+                affected_items=[f"day:{idx + 1}" for idx in target_indexes],
+                inputs={
+                    "target_indexes": target_indexes,
+                    "schedule_notes": warnings,
+                    "daily_start_time": cfg.daily_start_time,
+                    "daily_end_time": cfg.daily_end_time,
+                    "min_rest_time": cfg.min_rest_time,
+                    "route_type": cfg.route_type,
+                },
+            )
+        ],
+        decision_event={
+            "kind": "schedule_adjustment",
+            "target_indexes": target_indexes,
+            "schedule_applied": not schedule_failed,
+        },
+    )
 
 
 def verify_plan_node(state: TripPlannerState) -> Dict[str, Any]:
@@ -1811,6 +2763,10 @@ def _safe_float_or_none(value: Any) -> float | None:
 
 
 def _normalize_location(value: Any) -> dict[str, float]:
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(mode="json")
+    elif not isinstance(value, dict) and hasattr(value, "longitude") and hasattr(value, "latitude"):
+        value = {"longitude": getattr(value, "longitude"), "latitude": getattr(value, "latitude")}
     if isinstance(value, dict):
         return {
             "longitude": _safe_float_or_none(value.get("longitude") or value.get("lng")) or 0.0,
@@ -1819,7 +2775,52 @@ def _normalize_location(value: Any) -> dict[str, float]:
     return {"longitude": 0.0, "latitude": 0.0}
 
 
-def _normalize_plan_days(plan: dict[str, Any], request: Any) -> None:
+def _is_usable_location(value: Any) -> bool:
+    location = _normalize_location(value)
+    longitude = location["longitude"]
+    latitude = location["latitude"]
+    return -180 <= longitude <= 180 and -90 <= latitude <= 90 and not (longitude == 0.0 and latitude == 0.0)
+
+
+def _normalize_lookup_key(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or "").strip().lower())
+
+
+def _build_attraction_lookup(source_attractions: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    for item in source_attractions or []:
+        if not isinstance(item, dict):
+            continue
+        for key in (item.get("poi_id"), item.get("id"), item.get("name")):
+            normalized = _normalize_lookup_key(key)
+            if normalized:
+                lookup.setdefault(normalized, item)
+    return lookup
+
+
+def _find_source_attraction(
+    attraction: dict[str, Any],
+    lookup: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    for key in (attraction.get("poi_id"), attraction.get("id"), attraction.get("name")):
+        normalized = _normalize_lookup_key(key)
+        if normalized and normalized in lookup:
+            return lookup[normalized]
+
+    name_key = _normalize_lookup_key(attraction.get("name"))
+    if not name_key:
+        return None
+    for source_key, source in lookup.items():
+        if name_key in source_key or source_key in name_key:
+            return source
+    return None
+
+
+def _normalize_plan_days(
+    plan: dict[str, Any],
+    request: Any,
+    source_attractions: list[dict[str, Any]] | None = None,
+) -> None:
     """将 days 结构标准化为请求天数，优先减少全局重生。"""
     days = plan.get("days")
     if not isinstance(days, list):
@@ -1832,6 +2833,8 @@ def _normalize_plan_days(plan: dict[str, Any], request: Any) -> None:
 
     while len(days) < request.travel_days:
         days.append(_build_fallback_day(request, len(days)))
+
+    source_attraction_lookup = _build_attraction_lookup(source_attractions)
 
     for idx, day in enumerate(days):
         if not isinstance(day, dict):
@@ -1866,6 +2869,13 @@ def _normalize_plan_days(plan: dict[str, Any], request: Any) -> None:
             attraction["name"] = name
             attraction["address"] = str(attraction.get("address") or request.city)
             attraction["location"] = _normalize_location(attraction.get("location"))
+            source_attraction = _find_source_attraction(attraction, source_attraction_lookup)
+            if source_attraction is not None and not _is_usable_location(attraction["location"]):
+                source_location = _normalize_location(source_attraction.get("location"))
+                if _is_usable_location(source_location):
+                    attraction["location"] = source_location
+                    if attraction["address"] == request.city and source_attraction.get("address"):
+                        attraction["address"] = str(source_attraction["address"])
             attraction["visit_duration"] = _safe_int_value(attraction.get("visit_duration"), 90)
             attraction["description"] = str(attraction.get("description") or name)
             attraction["category"] = str(attraction.get("category") or "景点")
@@ -1908,6 +2918,7 @@ def normalize_trip_plan_payload(
     plan: dict[str, Any],
     request: Any,
     source_weather: list[dict[str, Any]] | None = None,
+    source_attractions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Normalize LLM plan JSON into a TripPlan-compatible payload."""
     if not isinstance(plan, dict):
@@ -1954,7 +2965,7 @@ def normalize_trip_plan_payload(
         ]
     if not isinstance(plan.get("budget_usage"), dict):
         plan["budget_usage"] = None
-    _normalize_plan_days(plan, request)
+    _normalize_plan_days(plan, request, source_attractions)
     _rebuild_budget(plan)
     return plan
 
@@ -2025,8 +3036,31 @@ def fix_plan_node(state: TripPlannerState) -> Dict[str, Any]:
     ]
     issues_block = "\n".join(issues_text)
     hard_constraints_block = _build_hard_constraints_block(state)
+    route_experience_context_data = json.dumps(
+        {
+            "route_experience_cards": _compact_working_context_for_planner(
+                _build_working_context({**state, "current_step": "fix_context_prepared"})
+            ).get("route_experience_cards", []),
+            "route_experience_claims": [
+                {
+                    "subject": fact.get("subject"),
+                    "claim": fact.get("claim"),
+                    "confidence": fact.get("confidence"),
+                    "scope": fact.get("scope"),
+                }
+                for fact in _copy_evidence_facts(state)
+                if fact.get("fact_type") == "route_experience"
+            ][-9:],
+            "priority_rule": "realtime_tool_evidence_over_route_experience",
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
     system_prompt = f"""{hard_constraints_block}
+
+Route Experience Evidence (low priority; never override real-time tool evidence):
+{route_experience_context_data}
 
 你是行程局部修复专家。你只能修复给定的失败天，不要重写整份计划。
 
@@ -2104,13 +3138,37 @@ def fix_plan_node(state: TripPlannerState) -> Dict[str, Any]:
 
     print(f"[GRAPH] 局部修复完成: 替换 {len(set(patched_indexes))} 天")
 
-    return {
+    result = {
         "final_plan": working_plan,
         "final_plan_raw": json.dumps(working_plan, ensure_ascii=False),
         "days_to_reschedule": sorted(set(patched_indexes)),
         "verify_count": state.get("verify_count", 0) + 1,
         "current_step": "plan_fixed_partial",
     }
+    return _attach_decision_ledger(
+        state,
+        result,
+        [
+            _new_decision_ledger_entry(
+                decision_type="schedule_adjustment_decision",
+                node="fix_plan",
+                action="request_reschedule",
+                subject="failed_days",
+                reason="Verification found fixable critical/high issues, so only failed days were patched and queued for rescheduling.",
+                outcome="patched_days",
+                affected_items=[f"day:{idx + 1}" for idx in sorted(set(patched_indexes))],
+                inputs={
+                    "failed_day_indexes": failed_day_indexes,
+                    "patched_indexes": sorted(set(patched_indexes)),
+                    "fixable_issues": fixable_issues,
+                },
+            )
+        ],
+        decision_event={
+            "kind": "repair_requested_reschedule",
+            "patched_indexes": sorted(set(patched_indexes)),
+        },
+    )
 
 
 # ==================== 条件路由函数 ====================
@@ -2153,7 +3211,7 @@ def info_gathering_router(state: TripPlannerState) -> str:
 
     if action == "submit_context":
         if all_required_sop_completed(state) and output.get("ready_for_planning") is True:
-            return "plan_trip"
+            return "route_experience_preplan"
         return "router_warning"
 
     if action == "continue":

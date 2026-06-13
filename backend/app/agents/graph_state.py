@@ -57,6 +57,103 @@ class GatheredContextState(TypedDict):
     transit_evidence: list[TransitEvidence]
 
 
+class EvidenceFactState(TypedDict, total=False):
+    """Normalized evidence unit derived from tool results."""
+
+    fact_id: str
+    fact_type: Literal[
+        "attraction_candidate",
+        "weather_forecast",
+        "hotel_candidate",
+        "local_event_candidate",
+        "transit_time",
+        "route_experience",
+    ]
+    source_tool: AllowedInfoToolName | Literal["route_experience_retrieval"]
+    source_type: Literal["tool", "route_experience"]
+    source: str
+    subject: str
+    claim: str
+    scope: dict[str, Any]
+    data: dict[str, Any]
+    confidence: float
+    collected_at: str
+    supports: list[str]
+    warning: str | None
+
+
+class DecisionLedgerEntryState(TypedDict, total=False):
+    """Structured audit trail entry explaining why the graph made a decision."""
+
+    ledger_id: str
+    decision_type: Literal[
+        "tool_call_decision",
+        "candidate_filter_decision",
+        "schedule_adjustment_decision",
+        "route_experience_retrieval_decision",
+    ]
+    node: str
+    action: str
+    subject: str
+    reason: str
+    outcome: str
+    affected_items: list[str]
+    evidence_fact_ids: list[str]
+    inputs: dict[str, Any]
+    created_at: str
+
+
+class RouteExperienceCardState(TypedDict, total=False):
+    """Route-level experience card retrieved from long-term memory."""
+
+    card_id: str
+    city: str
+    scenario: str
+    route_pattern: str
+    route_type: str
+    pace_tags: list[str]
+    weather_tags: list[str]
+    claim: str
+    risk_signals: list[str]
+    positive_signals: list[str]
+    counterexample: str | None
+    source_quality: str
+    support_count: int
+    confidence: float
+
+
+class RouteDecisionPointState(TypedDict, total=False):
+    """Rule-generated decision point for route experience JIT retrieval."""
+
+    scenario: str
+    city: str
+    day_index: int | None
+    route_sequence: list[str]
+    weather_tags: list[str]
+    pace_tags: list[str]
+    route_type: str
+    reason: str
+    generated_by: Literal["rules"]
+
+
+class WorkingContextState(TypedDict, total=False):
+    """Current trip constraints, collected facts, and graph decision state."""
+
+    trip: dict[str, Any]
+    constraints: dict[str, Any]
+    confirmed_plan: dict[str, Any] | None
+    accepted_feedbacks: list[str]
+    collection_status: dict[str, Any]
+    gathered_context: GatheredContextState
+    evidence_facts: list[EvidenceFactState]
+    route_decision_points: list[RouteDecisionPointState]
+    route_experience_cards: list[RouteExperienceCardState]
+    decision_state: dict[str, Any]
+    decision_ledger: list[DecisionLedgerEntryState]
+    decision_log: list[dict[str, Any]]
+    warnings: list[str]
+
+
 class ToolCallRecord(TypedDict, total=False):
     """Normalized tool invocation log for the info-gathering loop."""
 
@@ -120,6 +217,11 @@ class TripPlannerState(TypedDict, total=False):
     sop_required: SOPRequiredState
     sop_completed: SOPCompletedState
     gathered_context: GatheredContextState
+    evidence_facts: list[EvidenceFactState]
+    route_decision_points: list[RouteDecisionPointState]
+    route_experience_cards: list[RouteExperienceCardState]
+    decision_ledger: list[DecisionLedgerEntryState]
+    working_context: WorkingContextState
     context_summary: str
     last_tool_result: ToolResult | None
     tool_call_history: list[ToolCallRecord]

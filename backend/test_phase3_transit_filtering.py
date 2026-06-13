@@ -43,6 +43,34 @@ class FakeAmapService:
         }
 
 
+class TransitFallbackAmapService:
+    def __init__(self) -> None:
+        self.route_types: list[str] = []
+
+    def plan_route(
+        self,
+        origin_address: str,
+        destination_address: str,
+        origin_city: str | None = None,
+        destination_city: str | None = None,
+        route_type: str = "transit",
+    ):
+        self.route_types.append(route_type)
+        if route_type == "transit":
+            return {
+                "distance": 0.0,
+                "duration": 0,
+                "route_type": route_type,
+                "description": "route unavailable",
+            }
+        return {
+            "distance": 3.0,
+            "duration": 12,
+            "route_type": route_type,
+            "description": f"{route_type} route from {origin_address} to {destination_address}",
+        }
+
+
 class CapturingLLMResponse:
     def __init__(self, content: str) -> None:
         self.content = content
@@ -174,6 +202,21 @@ class TransitPhase3Tests(unittest.TestCase):
         self.assertTrue(result["sop_completed"]["transit_done"])
         self.assertEqual(result["gathered_context"]["transit_evidence"][0]["decision"], "drop_candidate")
         self.assertTrue(result["candidate_filter_notes"])
+
+    def test_estimate_transit_time_uses_route_fallback_when_transit_unavailable(self):
+        state = self.base_state()
+        service = TransitFallbackAmapService()
+
+        with patch("app.agents.tools.transit_tool.get_amap_service", return_value=service):
+            tool_result = estimate_transit_time_node(state)
+            result = merge_tool_result_node({**state, **tool_result})
+
+        evidence = result["gathered_context"]["transit_evidence"]
+        self.assertTrue(evidence)
+        self.assertEqual(evidence[0]["route_type"], "driving")
+        self.assertEqual(evidence[0]["fallback_route_type"], "driving")
+        self.assertIn("Transit route was unavailable", evidence[0]["reason"])
+        self.assertEqual(service.route_types[:2], ["transit", "driving"])
 
     def test_info_agent_selects_transit_tool_when_fixed_time_event_exists(self):
         state = self.base_state()

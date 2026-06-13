@@ -19,7 +19,7 @@
     </section>
 
     <section class="planner-card">
-      <a-form :model="formData" layout="vertical" @finish="handleSubmit">
+      <a-form v-if="!planDraft" :model="formData" layout="vertical" @finish="handleSubmit">
         <div class="form-block">
           <div class="block-title">
             <span class="block-icon pin">●</span>
@@ -215,9 +215,9 @@
             size="large"
             class="submit-button"
           >
-            {{ loading ? '正在生成旅行计划' : '生成旅行计划' }}
+            {{ loading ? '正在生成规划草案' : '预览规划方向' }}
           </a-button>
-          <p>生成将调用 AI 规划，预计需要 10-30 秒，请耐心等待</p>
+          <p>先确认大致方向，再进入完整信息收集与行程生成</p>
         </div>
 
         <div v-if="loading" class="loading-card">
@@ -229,17 +229,131 @@
           <span>{{ loadingStatus || '正在生成中...' }}</span>
         </div>
       </a-form>
+
+      <div v-else class="plan-preview">
+        <div class="preview-heading">
+          <div>
+            <span class="preview-kicker">Plan Preview</span>
+            <h2>先确认方向，再生成完整行程</h2>
+            <p>这一步只确认旅行策略，不提前查询天气、景点和酒店。</p>
+          </div>
+          <a-button html-type="button" class="ghost-button" :disabled="loading || isPlanningDraft" @click="resetPlanPreview">
+            返回修改表单
+          </a-button>
+        </div>
+
+        <div class="preview-grid">
+          <article class="preview-card summary-card">
+            <span class="preview-label">旅行摘要</span>
+            <strong>{{ planDraft.request_summary }}</strong>
+          </article>
+
+          <article class="preview-card">
+            <span class="preview-label">系统将优先收集</span>
+            <div class="preview-tags">
+              <span v-for="item in planDraft.required_sop" :key="item" class="preview-tag required">{{ item }}</span>
+            </div>
+            <div v-if="planDraft.optional_tools.length" class="optional-tools">
+              <span>可选增强</span>
+              <span v-for="item in planDraft.optional_tools" :key="item" class="preview-tag optional">{{ item }}</span>
+            </div>
+          </article>
+
+          <article class="preview-card">
+            <span class="preview-label">初步每日方向</span>
+            <ol class="day-outline">
+              <li v-for="item in planDraft.day_outline" :key="item">{{ item }}</li>
+            </ol>
+          </article>
+
+          <article class="preview-card">
+            <span class="preview-label">规划假设</span>
+            <ul class="preview-list">
+              <li v-for="item in planDraft.assumptions" :key="item">{{ item }}</li>
+            </ul>
+          </article>
+
+          <article class="preview-card">
+            <span class="preview-label">风险提示</span>
+            <ul class="preview-list">
+              <li v-for="item in planDraft.risk_notes" :key="item">{{ item }}</li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="feedback-card">
+          <div class="block-title compact">
+            <span class="block-icon note">●</span>
+            <h2>修改建议</h2>
+          </div>
+          <a-textarea
+            v-model:value="planFeedback"
+            placeholder="例如：希望少走路，酒店靠近地铁，第二天不要太满。"
+            :rows="4"
+            :maxlength="300"
+            :disabled="loading || isPlanningDraft"
+            show-count
+          />
+
+          <div v-if="acceptedPlanFeedbacks.length" class="feedback-history">
+            <span>待确认写入偏好的修改意见</span>
+            <p v-for="item in acceptedPlanFeedbacks" :key="item">{{ item }}</p>
+          </div>
+
+          <div v-if="draftError" class="draft-error">{{ draftError }}</div>
+
+          <div v-if="isPlanningDraft" class="loading-card preview-loading">
+            <a-progress
+              :percent="draftProgress"
+              status="active"
+              :stroke-color="{ '0%': '#10a7a7', '100%': '#1687d9' }"
+            />
+            <span>{{ draftProgressMessage }}</span>
+          </div>
+
+          <div v-if="loading" class="loading-card preview-loading">
+            <a-progress
+              :percent="loadingProgress"
+              status="active"
+              :stroke-color="{ '0%': '#10a7a7', '100%': '#1687d9' }"
+            />
+            <span>{{ loadingStatus || '正在生成完整行程...' }}</span>
+          </div>
+
+          <div class="preview-actions">
+            <a-button
+              html-type="button"
+              class="ghost-button"
+              :loading="isPlanningDraft"
+              :disabled="loading"
+              @click="handleReviseDraft"
+            >
+              重新规划
+            </a-button>
+            <a-button
+              type="primary"
+              html-type="button"
+              class="submit-button confirm-button"
+              :loading="loading"
+              :disabled="isPlanningDraft"
+              @click="handleConfirmPlan"
+            >
+              确认并生成完整行程
+            </a-button>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
-import { generateTripPlanStream, healthCheck } from '@/services/api'
+import { generatePlanPreview, generateTripPlanStream, healthCheck } from '@/services/api'
 import type { TripPlanStreamEvent } from '@/services/api'
-import type { TripFormData } from '@/types'
+import type { PlanDraft, TripFormData } from '@/types'
 import type { Dayjs } from 'dayjs'
 
 const TRIP_PLAN_STORAGE_KEY = 'tripPlan'
@@ -267,6 +381,15 @@ const loading = ref(false)
 const loadingProgress = ref(0)
 const loadingStatus = ref('')
 const backendHealthy = ref(true)
+const currentTripRequest = ref<TripFormData | null>(null)
+const planDraft = ref<PlanDraft | null>(null)
+const planFeedback = ref('')
+const acceptedPlanFeedbacks = ref<string[]>([])
+const isPlanningDraft = ref(false)
+const draftProgress = ref(0)
+const draftProgressMessage = ref('')
+const draftError = ref('')
+let draftProgressTimer: ReturnType<typeof setInterval> | null = null
 
 const transportationOptions = [
   { value: '公共交通', label: '公共交通', icon: '▣' },
@@ -310,6 +433,10 @@ onMounted(async () => {
   }
 })
 
+onBeforeUnmount(() => {
+  stopDraftProgress()
+})
+
 watch([() => formData.start_date, () => formData.end_date], ([start, end]) => {
   if (start && end) {
     const days = end.diff(start, 'day') + 1
@@ -351,35 +478,179 @@ const validateBudget = (): boolean => {
   return true
 }
 
-const handleSubmit = async () => {
+const buildTripRequest = (): TripFormData | null => {
   if (!formData.start_date || !formData.end_date) {
     message.error('请选择日期')
-    return
+    return null
   }
 
   if (!validateBudget()) {
+    return null
+  }
+
+  return {
+    city: formData.city,
+    start_date: formData.start_date.format('YYYY-MM-DD'),
+    end_date: formData.end_date.format('YYYY-MM-DD'),
+    travel_days: formData.travel_days,
+    transportation: formData.transportation,
+    accommodation: formData.accommodation,
+    preferences: [...formData.preferences],
+    free_text_input: formData.free_text_input,
+    max_budget: formData.max_budget,
+    budget_per_day: formData.budget_per_day,
+    daily_start_time: formData.daily_start_time ? formData.daily_start_time.format('HH:mm') : undefined,
+    daily_end_time: formData.daily_end_time ? formData.daily_end_time.format('HH:mm') : undefined,
+    max_attractions_per_day: formData.max_attractions_per_day
+  }
+}
+
+const handleSubmit = async () => {
+  const requestData = buildTripRequest()
+  if (!requestData) {
     return
   }
 
   loading.value = true
   loadingProgress.value = 0
-  loadingStatus.value = '正在初始化...'
+  loadingStatus.value = '正在生成规划草案...'
+  draftError.value = ''
+
+  try {
+    loadingProgress.value = 20
+    const response = await generatePlanPreview({
+      trip_request: requestData
+    })
+
+    if (response.success && response.data) {
+      loadingProgress.value = 100
+      loadingStatus.value = '规划草案已生成'
+      currentTripRequest.value = requestData
+      planDraft.value = response.data
+      acceptedPlanFeedbacks.value = []
+      planFeedback.value = ''
+      message.success('规划草案已生成')
+    } else {
+      message.error(response.message || '生成规划草案失败')
+    }
+  } catch (error: any) {
+    message.error(error.message || '生成规划草案失败，请稍后重试')
+  } finally {
+    setTimeout(() => {
+      loading.value = false
+      loadingProgress.value = 0
+      loadingStatus.value = ''
+    }, 1000)
+  }
+}
+
+const startDraftProgress = () => {
+  stopDraftProgress()
+  draftProgress.value = 10
+  draftProgressMessage.value = '已收到你的修改建议，正在调整旅行方向...'
+  draftProgressTimer = setInterval(() => {
+    if (draftProgress.value < 35) {
+      draftProgressMessage.value = '正在更新每日主题...'
+      draftProgress.value += 5
+    } else if (draftProgress.value < 65) {
+      draftProgressMessage.value = '正在校准工具策略...'
+      draftProgress.value += 4
+    } else if (draftProgress.value < 85) {
+      draftProgressMessage.value = '正在整理风险提示...'
+      draftProgress.value += 2
+    }
+  }, 360)
+}
+
+const stopDraftProgress = () => {
+  if (draftProgressTimer) {
+    clearInterval(draftProgressTimer)
+    draftProgressTimer = null
+  }
+}
+
+const appendAcceptedFeedback = (feedback: string) => {
+  const trimmed = feedback.trim()
+  if (trimmed && !acceptedPlanFeedbacks.value.includes(trimmed)) {
+    acceptedPlanFeedbacks.value.push(trimmed)
+  }
+}
+
+const handleReviseDraft = async () => {
+  if (!currentTripRequest.value || !planDraft.value) {
+    message.error('请先生成规划草案')
+    return
+  }
+  const feedback = planFeedback.value.trim()
+  if (!feedback) {
+    message.warning('请先填写修改建议')
+    return
+  }
+
+  isPlanningDraft.value = true
+  draftError.value = ''
+  startDraftProgress()
+
+  try {
+    const response = await generatePlanPreview({
+      trip_request: currentTripRequest.value,
+      previous_plan_draft: planDraft.value,
+      user_feedback: feedback
+    })
+    draftProgress.value = 100
+    draftProgressMessage.value = '规划草案已更新'
+    if (response.success && response.data) {
+      planDraft.value = response.data
+      appendAcceptedFeedback(feedback)
+      planFeedback.value = ''
+      message.success('规划草案已更新')
+    } else {
+      draftError.value = response.message || '重新规划失败'
+    }
+  } catch (error: any) {
+    draftError.value = error.message || '重新规划失败，请稍后重试'
+  } finally {
+    stopDraftProgress()
+    setTimeout(() => {
+      isPlanningDraft.value = false
+      draftProgress.value = 0
+      draftProgressMessage.value = ''
+    }, 600)
+  }
+}
+
+const resetPlanPreview = () => {
+  stopDraftProgress()
+  planDraft.value = null
+  currentTripRequest.value = null
+  planFeedback.value = ''
+  acceptedPlanFeedbacks.value = []
+  draftError.value = ''
+  isPlanningDraft.value = false
+}
+
+const handleConfirmPlan = async () => {
+  if (!currentTripRequest.value || !planDraft.value) {
+    message.error('请先生成规划草案')
+    return
+  }
+
+  const pendingFeedback = planFeedback.value.trim()
+  const confirmedFeedbacks = [...acceptedPlanFeedbacks.value]
+  if (pendingFeedback && !confirmedFeedbacks.includes(pendingFeedback)) {
+    confirmedFeedbacks.push(pendingFeedback)
+  }
+
+  loading.value = true
+  loadingProgress.value = 0
+  loadingStatus.value = '正在初始化完整生成...'
 
   try {
     const requestData: TripFormData = {
-      city: formData.city,
-      start_date: formData.start_date.format('YYYY-MM-DD'),
-      end_date: formData.end_date.format('YYYY-MM-DD'),
-      travel_days: formData.travel_days,
-      transportation: formData.transportation,
-      accommodation: formData.accommodation,
-      preferences: formData.preferences,
-      free_text_input: formData.free_text_input,
-      max_budget: formData.max_budget,
-      budget_per_day: formData.budget_per_day,
-      daily_start_time: formData.daily_start_time ? formData.daily_start_time.format('HH:mm') : undefined,
-      daily_end_time: formData.daily_end_time ? formData.daily_end_time.format('HH:mm') : undefined,
-      max_attractions_per_day: formData.max_attractions_per_day
+      ...currentTripRequest.value,
+      approved_plan_draft: planDraft.value,
+      user_plan_feedback: pendingFeedback || confirmedFeedbacks[confirmedFeedbacks.length - 1],
+      accepted_plan_feedbacks: confirmedFeedbacks
     }
 
     const response = await generateTripPlanStream(requestData, (streamEvent: TripPlanStreamEvent) => {
@@ -737,6 +1008,193 @@ const handleSubmit = async () => {
   font-weight: 700;
 }
 
+.plan-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.preview-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding-bottom: 22px;
+  border-bottom: 1px solid var(--line);
+}
+
+.preview-kicker {
+  display: inline-flex;
+  margin-bottom: 8px;
+  color: var(--primary-dark);
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.preview-heading h2 {
+  margin: 0 0 8px;
+  color: var(--ink);
+  font-size: 26px;
+  font-weight: 900;
+}
+
+.preview-heading p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.preview-card,
+.feedback-card {
+  padding: 20px;
+  border-radius: 14px;
+  background: #f8fcff;
+  border: 1px solid #dceff4;
+  box-shadow: 0 8px 22px rgba(38, 86, 126, 0.08);
+}
+
+.summary-card {
+  grid-column: 1 / -1;
+  background: linear-gradient(135deg, rgba(234, 255, 255, 0.96), rgba(244, 250, 255, 0.96));
+}
+
+.preview-label {
+  display: block;
+  margin-bottom: 10px;
+  color: #52647d;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.summary-card strong {
+  display: block;
+  color: var(--ink);
+  font-size: 22px;
+  line-height: 1.45;
+}
+
+.preview-tags,
+.optional-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.optional-tools {
+  align-items: center;
+  margin-top: 14px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.preview-tag {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.preview-tag.required {
+  color: #047a7e;
+  background: #eaffff;
+  border: 1px solid rgba(16, 167, 167, 0.28);
+}
+
+.preview-tag.optional {
+  color: #196fae;
+  background: #edf7ff;
+  border: 1px solid rgba(22, 135, 217, 0.24);
+}
+
+.day-outline,
+.preview-list {
+  margin: 0;
+  padding-left: 20px;
+  color: #263b5a;
+  line-height: 1.8;
+  font-size: 14px;
+}
+
+.feedback-card {
+  background: rgba(255, 255, 255, 0.82);
+}
+
+.block-title.compact {
+  margin-bottom: 14px;
+}
+
+.feedback-history {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f5fbff;
+  border: 1px dashed #c8e2ee;
+}
+
+.feedback-history span {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.feedback-history p {
+  margin: 6px 0 0;
+  color: #263b5a;
+  font-size: 14px;
+}
+
+.draft-error {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  color: #b42318;
+  background: #fff3f0;
+  border: 1px solid #ffd2c7;
+  font-weight: 700;
+}
+
+.preview-loading {
+  max-width: none;
+}
+
+.preview-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 14px;
+  margin-top: 18px;
+}
+
+.ghost-button {
+  height: 42px;
+  padding: 0 20px;
+  border-radius: 999px;
+  color: #176078;
+  border-color: #c7ddea;
+  background: #fff;
+  font-weight: 900;
+}
+
+.confirm-button {
+  width: auto;
+  min-width: 240px;
+  height: 46px;
+  font-size: 16px;
+}
+
 :deep(.ant-form-item) {
   margin-bottom: 0;
 }
@@ -784,6 +1242,10 @@ const handleSubmit = async () => {
   .destination-grid,
   .budget-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .preview-grid {
+    grid-template-columns: 1fr;
   }
 
   .chip-grid.four,
@@ -839,6 +1301,17 @@ const handleSubmit = async () => {
   .days-counter {
     justify-content: flex-start;
     margin-bottom: 0;
+  }
+
+  .preview-heading,
+  .preview-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .confirm-button,
+  .ghost-button {
+    width: 100%;
   }
 }
 </style>

@@ -339,7 +339,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { DownOutlined } from '@ant-design/icons-vue'
 import AMapLoader from '@amap/amap-jsapi-loader'
-import { API_BASE_URL, getTripPlan, updateTripPlan } from '@/services/api'
+import { API_BASE_URL, getTripPlan, planMapRoute, updateTripPlan } from '@/services/api'
 import type { AgentDiagnostics, TripPlan, TimelineItem } from '@/types'
 
 const TRIP_PLAN_STORAGE_KEY = 'tripPlan'
@@ -889,7 +889,7 @@ const initMap = async () => {
     const AMap = await AMapLoader.load({
       key: import.meta.env.VITE_AMAP_WEB_JS_KEY,
       version: '2.0',
-      plugins: ['AMap.Marker', 'AMap.Polyline', 'AMap.InfoWindow']
+      plugins: ['AMap.Marker', 'AMap.Polyline', 'AMap.InfoWindow', 'AMap.Geocoder']
     })
 
     map = new AMap.Map('amap-container', {
@@ -898,30 +898,58 @@ const initMap = async () => {
       viewMode: '3D'
     })
 
-    addAttractionMarkers(AMap)
+    await addAttractionMarkers(AMap)
   } catch (error) {
     console.error('地图加载失败:', error)
     message.error('地图加载失败')
   }
 }
 
-const addAttractionMarkers = (AMap: any) => {
+const getUsableLocation = (location: any) => {
+  if (!location) return null
+  const longitude = Number(location.longitude ?? location.lng ?? location.getLng?.())
+  const latitude = Number(location.latitude ?? location.lat ?? location.getLat?.())
+  if (!Number.isFinite(longitude) || !Number.isFinite(latitude)) return null
+  if (longitude === 0 && latitude === 0) return null
+  return { longitude, latitude }
+}
+
+const geocodeAttraction = (geocoder: any, attraction: any): Promise<{ longitude: number; latitude: number } | null> => {
+  const keyword = attraction.address || attraction.name
+  if (!keyword) return Promise.resolve(null)
+  return new Promise(resolve => {
+    geocoder.getLocation(keyword, (status: string, result: any) => {
+      if (status !== 'complete' || !Array.isArray(result?.geocodes) || !result.geocodes.length) {
+        resolve(null)
+        return
+      }
+      resolve(getUsableLocation(result.geocodes[0]?.location))
+    })
+  })
+}
+
+const addAttractionMarkers = async (AMap: any) => {
   if (!tripPlan.value || !map) return
 
   const markers: any[] = []
   const allAttractions: any[] = []
+  const geocoder = new AMap.Geocoder({ city: tripPlan.value.city })
 
-  tripPlan.value.days.forEach((day, dayIndex) => {
-    day.attractions.forEach((attraction, attrIndex) => {
-      if (attraction.location && attraction.location.longitude && attraction.location.latitude) {
+  for (const [dayIndex, day] of tripPlan.value.days.entries()) {
+    for (const [attrIndex, attraction] of day.attractions.entries()) {
+      const location = getUsableLocation(attraction.location) || await geocodeAttraction(geocoder, attraction)
+      if (location) {
         allAttractions.push({
           ...attraction,
+          location,
           dayIndex,
           attrIndex
         })
+      } else {
+        console.warn('景点缺少可用坐标，地图跳过:', attraction.name, attraction.address)
       }
-    })
-  })
+    }
+  }
 
   allAttractions.forEach((attraction, index) => {
     const marker = new AMap.Marker({
@@ -958,10 +986,35 @@ const addAttractionMarkers = (AMap: any) => {
     map.setFitView(markers)
   }
 
-  drawRoutes(AMap, allAttractions)
+  await drawRoutes(AMap, allAttractions)
 }
 
-const drawRoutes = (AMap: any, attractions: any[]) => {
+const inferRouteType = (transportation?: string) => {
+  const value = transportation || ''
+  if (value.includes('自驾') || value.toLowerCase().includes('driv')) return 'driving'
+  if (value.includes('公共') || value.includes('公交') || value.includes('地铁') || value.toLowerCase().includes('transit')) return 'transit'
+  return 'walking'
+}
+
+const buildStraightPath = (attractions: any[]) =>
+  attractions.map(attr => [attr.location.longitude, attr.location.latitude])
+
+const fetchRoutePath = async (origin: any, destination: any, routeType: string) => {
+  const route = await planMapRoute({
+    origin_address: origin.address || origin.name,
+    destination_address: destination.address || destination.name,
+    origin_city: tripPlan.value?.city,
+    destination_city: tripPlan.value?.city,
+    route_type: routeType
+  })
+  const path = route?.path
+  if (!path || path.length < 2) {
+    return null
+  }
+  return path.map(point => [point.longitude, point.latitude])
+}
+
+const drawRoutes = async (AMap: any, attractions: any[]) => {
   if (!map || attractions.length < 2) return
 
   const dayGroups: Record<string, any[]> = {}
@@ -972,22 +1025,35 @@ const drawRoutes = (AMap: any, attractions: any[]) => {
     dayGroups[attr.dayIndex].push(attr)
   })
 
-  Object.values(dayGroups).forEach(dayAttractions => {
-    if (dayAttractions.length < 2) return
+  for (const dayAttractions of Object.values(dayGroups)) {
+    if (dayAttractions.length < 2) continue
 
-    const path = dayAttractions.map(attr => [attr.location.longitude, attr.location.latitude])
+    const routeType = inferRouteType(dayAttractions[0]?.transportation || tripPlan.value?.days?.[dayAttractions[0]?.dayIndex]?.transportation)
+    const routePaths: any[] = []
+    for (let index = 0; index < dayAttractions.length - 1; index += 1) {
+      const origin = dayAttractions[index]
+      const destination = dayAttractions[index + 1]
+      const routePath = await fetchRoutePath(origin, destination, routeType)
+      if (routePath) {
+        routePaths.push(routePath)
+      } else {
+        routePaths.push(buildStraightPath([origin, destination]))
+      }
+    }
 
-    const polyline = new AMap.Polyline({
-      path,
-      strokeColor: '#1687d9',
-      strokeWeight: 5,
-      strokeOpacity: 0.82,
-      strokeStyle: 'solid',
-      showDir: true
+    routePaths.forEach(path => {
+      const polyline = new AMap.Polyline({
+        path,
+        strokeColor: '#1687d9',
+        strokeWeight: 5,
+        strokeOpacity: 0.82,
+        strokeStyle: 'solid',
+        showDir: true
+      })
+
+      map.add(polyline)
     })
-
-    map.add(polyline)
-  })
+  }
 }
 </script>
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import unittest
@@ -10,6 +9,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from pydantic import ValidationError
 
 os.environ.setdefault("DEBUG", "false")
@@ -25,21 +25,8 @@ from app.agents.tools.local_events_tool import (  # noqa: E402
     SearchLocalEventsInput,
     search_local_events_tool,
 )
-from app.models.schemas import TripRequest  # noqa: E402
+from app.models.schemas import Location, TripRequest  # noqa: E402
 from app.services.local_events_service import LocalEventsService  # noqa: E402
-
-
-class FakeLLMResponse:
-    def __init__(self, content: str) -> None:
-        self.content = content
-
-
-class FakeLLM:
-    def __init__(self, content: str) -> None:
-        self._content = content
-
-    def invoke(self, _messages):
-        return FakeLLMResponse(self._content)
 
 
 class CapturingLLM:
@@ -49,7 +36,65 @@ class CapturingLLM:
 
     def invoke(self, messages):
         self.messages = messages
-        return FakeLLMResponse(self._content)
+        return SimpleNamespace(content=self._content)
+
+
+_DEFAULT_LOCATION = object()
+
+
+class FakeAmapService:
+    def __init__(
+        self,
+        location: Location | None | object = _DEFAULT_LOCATION,
+        pois: list[object] | None = None,
+    ) -> None:
+        self.location = Location(longitude=121.47, latitude=31.23) if location is _DEFAULT_LOCATION else location
+        self.pois = pois or []
+        self.calls: list[tuple[str, str | None]] = []
+        self.search_calls: list[tuple[str, str, bool]] = []
+
+    def geocode(self, address: str, city: str | None = None):
+        self.calls.append((address, city))
+        return self.location
+
+    def search_poi(self, keywords: str, city: str, citylimit: bool = True):
+        self.search_calls.append((keywords, city, citylimit))
+        return self.pois
+
+
+class FakePredictHQResponse:
+    def __init__(self, payload: object, *, status_code: int = 200, json_error: Exception | None = None) -> None:
+        self._payload = payload
+        self.status_code = status_code
+        self._json_error = json_error
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            request = httpx.Request("GET", "https://api.predicthq.com/v1/events/")
+            response = httpx.Response(self.status_code, request=request)
+            raise httpx.HTTPStatusError("PredictHQ failed", request=request, response=response)
+
+    def json(self):
+        if self._json_error is not None:
+            raise self._json_error
+        return self._payload
+
+
+class CapturingHTTPClient:
+    def __init__(self, response: FakePredictHQResponse, **kwargs) -> None:
+        self.response = response
+        self.kwargs = kwargs
+        self.requests: list[dict[str, object]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        return False
+
+    def get(self, url: str, *, headers: dict[str, str], params: dict[str, object]):
+        self.requests.append({"url": url, "headers": headers, "params": params})
+        return self.response
 
 
 class LocalEventsToolingTests(unittest.TestCase):
@@ -148,44 +193,316 @@ class LocalEventsToolingTests(unittest.TestCase):
     def test_legacy_local_events_symbol_is_removed(self):
         self.assertFalse(hasattr(graph_nodes_module, "_legacy_search_local_events_node"))
 
-    @patch(
-        "app.services.local_events_service.create_local_events_llm",
-        return_value=FakeLLM(
-            json.dumps(
-                [
+    def predicthq_settings(self, **overrides):
+        payload = {
+            "predicthq_api_key": "phq-token",
+            "predicthq_base_url": "https://api.predicthq.com",
+            "predicthq_radius_km": 30,
+            "predicthq_limit": 5,
+            "predicthq_timeout": 10,
+            "predicthq_event_categories": "concerts,festivals",
+        }
+        payload.update(overrides)
+        return SimpleNamespace(**payload)
+
+    def test_service_queries_predicthq_with_auth_categories_and_lat_lng_order(self):
+        response = FakePredictHQResponse(
+            {
+                "count": 1,
+                "overflow": False,
+                "results": [
                     {
-                        "name": "过期展览",
-                        "category": "展览",
-                        "date": "2026-04-25",
-                        "time_window": "10:00-12:00",
-                        "address": "上海某展馆",
-                        "description": "不在旅行日期内",
-                        "interest_match_terms": ["展览"],
+                        "id": "evt-1",
+                        "title": "Shanghai Jazz Night",
+                        "category": "concerts",
+                        "labels": ["music"],
+                        "description": "Live jazz performance",
+                        "start_local": "2026-04-20T19:30:00",
+                        "end_local": "2026-04-20T21:30:00",
+                        "rank": 72,
+                        "local_rank": 80,
+                        "phq_attendance": 1200,
+                        "geo": {
+                            "address": {"formatted_address": "上海音乐厅"},
+                            "geometry": {"coordinates": [121.49, 31.24]},
+                        },
+                    }
+                ],
+            }
+        )
+        client = CapturingHTTPClient(response)
+        amap = FakeAmapService(Location(longitude=121.47, latitude=31.23))
+        service = LocalEventsService(amap_service=amap, http_client_factory=lambda **kwargs: client)
+
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="上海",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["音乐"],
+                daily_start_time="09:00",
+                daily_end_time="23:00",
+            )
+
+        request = client.requests[0]
+        self.assertEqual(request["headers"]["Authorization"], "Bearer phq-token")
+        self.assertEqual(request["params"]["category"], "concerts,festivals")
+        self.assertEqual(request["params"]["within"], "30km@31.23,121.47")
+        self.assertEqual(request["params"]["active.gte"], "2026-04-20")
+        self.assertEqual(request["params"]["active.lte"], "2026-04-21")
+        self.assertEqual(result["items"][0]["source"], "predicthq")
+        self.assertEqual(result["items"][0]["source_id"], "evt-1")
+        self.assertEqual(result["items"][0]["location"], {"longitude": 121.49, "latitude": 31.24})
+
+    def test_service_uses_predicted_end_local_when_end_equals_start(self):
+        response = FakePredictHQResponse(
+            {
+                "count": 1,
+                "overflow": False,
+                "results": [
+                    {
+                        "id": "evt-2",
+                        "title": "Katy Perry",
+                        "category": "concerts",
+                        "labels": ["music"],
+                        "start_local": "2026-04-20T19:30:00",
+                        "end_local": "2026-04-20T19:30:00",
+                        "predicted_end_local": "2026-04-20T23:40:00",
+                        "geo": {"address": {"formatted_address": "上海体育馆"}},
+                    }
+                ],
+            }
+        )
+        service = LocalEventsService(
+            amap_service=FakeAmapService(),
+            http_client_factory=lambda **kwargs: CapturingHTTPClient(response),
+        )
+
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="上海",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["音乐"],
+                daily_start_time="09:00",
+                daily_end_time="23:59",
+            )
+
+        self.assertEqual(result["items"][0]["date"], "2026-04-20")
+        self.assertEqual(result["items"][0]["time_window"], "19:30-23:40")
+        self.assertEqual(result["items"][0]["conflict_status"], "feasible")
+
+    def test_service_returns_unknown_when_end_time_is_not_available(self):
+        response = FakePredictHQResponse(
+            {
+                "count": 1,
+                "overflow": False,
+                "results": [
+                    {
+                        "id": "evt-3",
+                        "title": "Open Gallery Day",
+                        "category": "community",
+                        "start_local": "2026-04-20T10:00:00",
+                        "end_local": "2026-04-20T10:00:00",
+                    }
+                ],
+            }
+        )
+        service = LocalEventsService(
+            amap_service=FakeAmapService(),
+            http_client_factory=lambda **kwargs: CapturingHTTPClient(response),
+        )
+
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="上海",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["展览"],
+                daily_start_time="09:00",
+                daily_end_time="21:00",
+            )
+
+        self.assertEqual(result["items"][0]["time_window"], "")
+        self.assertEqual(result["items"][0]["conflict_status"], "unknown")
+
+    def test_service_returns_warning_without_api_key_and_skips_http(self):
+        client = CapturingHTTPClient(FakePredictHQResponse({"results": []}))
+        service = LocalEventsService(
+            amap_service=FakeAmapService(),
+            http_client_factory=lambda **kwargs: client,
+        )
+
+        with patch(
+            "app.services.local_events_service.get_settings",
+            return_value=self.predicthq_settings(predicthq_api_key=""),
+        ):
+            result = service.search_local_events(
+                city="上海",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["展览"],
+            )
+
+        self.assertEqual(result["items"], [])
+        self.assertIn("API key", result["warning"])
+        self.assertEqual(client.requests, [])
+
+    def test_service_returns_warning_when_geocode_fails(self):
+        service = LocalEventsService(amap_service=FakeAmapService(location=None))
+
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="不存在城市",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["展览"],
+            )
+
+        self.assertEqual(result["items"], [])
+        self.assertIn("geocode", result["warning"])
+
+    def test_service_uses_city_center_fallback_when_shanghai_geocode_fails(self):
+        response = FakePredictHQResponse({"results": []})
+        client = CapturingHTTPClient(response)
+        service = LocalEventsService(
+            amap_service=FakeAmapService(location=None),
+            http_client_factory=lambda **kwargs: client,
+        )
+
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="上海",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["展览"],
+            )
+
+        self.assertEqual(result["items"], [])
+        self.assertIn("No PredictHQ", result["warning"])
+        self.assertEqual(client.requests[0]["params"]["within"], "30km@31.2304,121.4737")
+
+    def test_service_uses_city_center_fallback_when_shenzhen_geocode_fails(self):
+        response = FakePredictHQResponse({"results": []})
+        client = CapturingHTTPClient(response)
+        service = LocalEventsService(
+            amap_service=FakeAmapService(location=None),
+            http_client_factory=lambda **kwargs: client,
+        )
+
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="深圳",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["展览"],
+            )
+
+        self.assertEqual(result["items"], [])
+        self.assertIn("No PredictHQ", result["warning"])
+        self.assertEqual(client.requests[0]["params"]["within"], "30km@22.5431,114.0579")
+
+    def test_service_uses_generic_city_center_poi_fallback_for_unlisted_city(self):
+        response = FakePredictHQResponse({"results": []})
+        client = CapturingHTTPClient(response)
+        amap = FakeAmapService(
+            location=None,
+            pois=[SimpleNamespace(location=Location(longitude=120.5853, latitude=31.2989))],
+        )
+        service = LocalEventsService(
+            amap_service=amap,
+            http_client_factory=lambda **kwargs: client,
+        )
+
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="苏州",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["展览"],
+            )
+
+        self.assertEqual(result["items"], [])
+        self.assertIn("No PredictHQ", result["warning"])
+        self.assertEqual(client.requests[0]["params"]["within"], "30km@31.2989,120.5853")
+        self.assertEqual(amap.search_calls[0], ("苏州市政府", "苏州", True))
+
+    def test_service_returns_warning_for_http_and_invalid_payload_failures(self):
+        cases = [
+            FakePredictHQResponse({"results": []}, status_code=403),
+            FakePredictHQResponse({}, json_error=ValueError("bad json")),
+            FakePredictHQResponse({"count": 1}),
+        ]
+        for response in cases:
+            service = LocalEventsService(
+                amap_service=FakeAmapService(),
+                http_client_factory=lambda response=response, **kwargs: CapturingHTTPClient(response),
+            )
+            with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+                result = service.search_local_events(
+                    city="上海",
+                    start_date="2026-04-20",
+                    end_date="2026-04-21",
+                    interest_keywords=["展览"],
+                )
+            self.assertEqual(result["items"], [])
+            self.assertIsNotNone(result["warning"])
+
+    def test_service_returns_clear_warning_for_predicthq_auth_failure(self):
+        service = LocalEventsService(
+            amap_service=FakeAmapService(),
+            http_client_factory=lambda **kwargs: CapturingHTTPClient(
+                FakePredictHQResponse({"error": "unauthorized"}, status_code=401)
+            ),
+        )
+
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="上海",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["展览"],
+            )
+
+        self.assertEqual(result["items"], [])
+        self.assertIn("API key is invalid or unauthorized", result["warning"])
+
+    def test_service_marks_conflicting_and_unknown_statuses(self):
+        response = FakePredictHQResponse(
+            {
+                "count": 2,
+                "overflow": False,
+                "results": [
+                    {
+                        "id": "evt-4",
+                        "title": "过期展览",
+                        "category": "expos",
+                        "start_local": "2026-04-25T10:00:00",
+                        "end_local": "2026-04-25T12:00:00",
                     },
                     {
-                        "name": "周末亲子市集",
-                        "category": "亲子",
-                        "date": "2026-04-20",
-                        "time_window": "",
-                        "address": "上海某公园",
-                        "description": "适合带娃散步",
-                        "interest_match_terms": ["亲子"],
+                        "id": "evt-5",
+                        "title": "周末亲子市集",
+                        "category": "community",
+                        "start_local": "2026-04-20T10:00:00",
+                        "end_local": "2026-04-20T10:00:00",
                     },
                 ],
-                ensure_ascii=False,
-            )
-        ),
-    )
-    def test_service_marks_conflicting_and_unknown_statuses(self, _llm):
-        service = LocalEventsService()
-        result = service.search_local_events(
-            city="上海",
-            start_date="2026-04-20",
-            end_date="2026-04-21",
-            interest_keywords=["展览", "亲子"],
-            daily_start_time="09:00",
-            daily_end_time="21:00",
+            }
         )
+        service = LocalEventsService(
+            amap_service=FakeAmapService(),
+            http_client_factory=lambda **kwargs: CapturingHTTPClient(response),
+        )
+        with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
+            result = service.search_local_events(
+                city="上海",
+                start_date="2026-04-20",
+                end_date="2026-04-21",
+                interest_keywords=["展览", "亲子"],
+                daily_start_time="09:00",
+                daily_end_time="21:00",
+            )
         self.assertEqual(result["items"][0]["conflict_status"], "conflicting")
         self.assertEqual(result["items"][1]["conflict_status"], "unknown")
 

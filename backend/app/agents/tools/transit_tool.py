@@ -83,11 +83,11 @@ def estimate_transit_time_tool(
             destination_address = str(destination.get("address") or "")
             if not origin_address or not destination_address:
                 continue
-            route = service.plan_route(
+            route, fallback_route_type = _plan_route_with_fallback(
+                service=service,
                 origin_address=origin_address,
                 destination_address=destination_address,
-                origin_city=city,
-                destination_city=city,
+                city=city,
                 route_type=route_type,
             )
             duration = int(route.get("duration") or 0)
@@ -99,6 +99,11 @@ def estimate_transit_time_tool(
                 if decision == "drop_candidate"
                 else "Travel time acceptable."
             )
+            if fallback_route_type:
+                reason = (
+                    f"Transit route was unavailable; used {fallback_route_type} route evidence instead. "
+                    f"{reason}"
+                )
             evidence.append(
                 {
                     "origin_name": str(origin.get("name") or origin_address),
@@ -106,6 +111,8 @@ def estimate_transit_time_tool(
                     "duration_minutes": duration,
                     "decision": decision,
                     "reason": reason,
+                    "route_type": str(route.get("route_type") or route_type),
+                    "fallback_route_type": fallback_route_type,
                 }
             )
     except Exception as exc:
@@ -124,3 +131,34 @@ def estimate_transit_time_tool(
             "threshold_minutes": threshold_minutes,
         },
     }
+
+
+def _plan_route_with_fallback(
+    *,
+    service: Any,
+    origin_address: str,
+    destination_address: str,
+    city: str,
+    route_type: str,
+) -> tuple[dict[str, Any], str | None]:
+    route = service.plan_route(
+        origin_address=origin_address,
+        destination_address=destination_address,
+        origin_city=city,
+        destination_city=city,
+        route_type=route_type,
+    )
+    if int(route.get("duration") or 0) > 0 or route_type != "transit":
+        return route, None
+
+    for fallback_route_type in ("driving", "walking"):
+        fallback_route = service.plan_route(
+            origin_address=origin_address,
+            destination_address=destination_address,
+            origin_city=city,
+            destination_city=city,
+            route_type=fallback_route_type,
+        )
+        if int(fallback_route.get("duration") or 0) > 0:
+            return fallback_route, fallback_route_type
+    return route, None

@@ -37,19 +37,31 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173,http://127.0.0.1:3000"
 
     amap_api_key: str = ""
+    amap_mcp_timeout: float = 60.0
+    amap_mcp_circuit_breaker_seconds: float = 60.0
 
     unsplash_access_key: str = os.getenv("UNSPLASH_ACCESS_KEY", "")
     unsplash_secret_key: str = os.getenv("UNSPLASH_SECRET_KEY", "")
 
     llm_api_key: str = ""
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    llm_model: str =os.getenv("LLM_MODEL_ID")
+    llm_model: str = os.getenv("LLM_MODEL_ID", "")
     # Dedicated model for judge/eval (separate from generation model).
     judge_model: str = "glm-4.7"
-    llm_embedding_model: str = "text-embedding-3-small"
-    info_gathering_use_llm: bool = True
+    embedding_provider: str = "ollama"
+    embedding_base_url: str = "http://localhost:11434"
+    embedding_dimensions: int = 1024
+    embedding_timeout: float = 5.0
+    llm_embedding_model: str = "bge-m3"
+    info_gathering_use_llm: bool = False
     rag_debug: bool = False
     schedule_use_mcp_route: bool = False
+    predicthq_api_key: str = ""
+    predicthq_base_url: str = "https://api.predicthq.com"
+    predicthq_radius_km: float = 30.0
+    predicthq_limit: int = 5
+    predicthq_timeout: float = 10.0
+    predicthq_event_categories: str = "conferences,expos,concerts,festivals,performing-arts,community,sports"
     log_level: str = "INFO"
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/trip_planner"
     database_echo: bool = False

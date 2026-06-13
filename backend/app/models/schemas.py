@@ -5,6 +5,26 @@ from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field, field_validator
 
 
+class PlanDraft(BaseModel):
+    """用户确认完整生成前的轻量规划草案。"""
+
+    request_summary: str = Field(..., description="旅行请求摘要")
+    assumptions: List[str] = Field(default_factory=list, description="草案采用的规划假设")
+    required_sop: List[str] = Field(default_factory=list, description="确认后完整生成需要执行的必查项")
+    optional_tools: List[str] = Field(default_factory=list, description="确认后可按需触发的增强工具")
+    day_outline: List[str] = Field(default_factory=list, description="每日大致方向")
+    risk_notes: List[str] = Field(default_factory=list, description="风险提示")
+    plan_feedback_summary: Optional[str] = Field(default=None, description="用户修改意见摘要")
+
+
+class PlanPreviewResponse(BaseModel):
+    """Plan Preview 接口响应。"""
+
+    success: bool = Field(..., description="是否成功")
+    message: str = Field(default="", description="返回消息")
+    data: PlanDraft = Field(..., description="规划草案")
+
+
 class TripRequest(BaseModel):
     """旅行规划请求。"""
 
@@ -32,6 +52,9 @@ class TripRequest(BaseModel):
 
     avoid_rush_hour: Optional[bool] = Field(default=False, description="是否避开高峰期", example=False)
     max_attractions_per_day: Optional[int] = Field(default=4, description="每天最多景点数", example=4)
+    approved_plan_draft: Optional[PlanDraft] = Field(default=None, description="用户确认后的规划草案")
+    user_plan_feedback: Optional[str] = Field(default=None, description="用户确认前最后一次修改意见")
+    accepted_plan_feedbacks: List[str] = Field(default_factory=list, description="用户确认前提交过的修改意见")
 
     @field_validator("max_budget")
     @classmethod
@@ -50,6 +73,14 @@ class TripRequest(BaseModel):
         if max_budget and travel_days and value * travel_days > max_budget:
             raise ValueError("每日预算乘以天数不能超过总预算")
         return value
+
+
+class PlanPreviewRequest(BaseModel):
+    """Plan Preview 生成或修订请求。"""
+
+    trip_request: TripRequest = Field(..., description="原始旅行规划请求")
+    previous_plan_draft: Optional[PlanDraft] = Field(default=None, description="上一版规划草案")
+    user_feedback: Optional[str] = Field(default=None, description="用户对上一版草案的修改意见")
 
 
 class POISearchRequest(BaseModel):
@@ -224,6 +255,8 @@ class RouteInfo(BaseModel):
     duration: int = Field(..., description="耗时")
     route_type: str = Field(..., description="路线类型")
     description: str = Field(..., description="路线描述")
+    path: List[Location] = Field(default_factory=list, description="路线轨迹坐标点")
+    polyline: Optional[str] = Field(default=None, description="高德原始 polyline 字符串")
 
 
 class RouteResponse(BaseModel):

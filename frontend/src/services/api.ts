@@ -1,5 +1,13 @@
 ﻿import axios from 'axios'
-import type { TripFormData, TripPlan, TripPlanResponse, TripPlanUpdateRequest } from '@/types'
+import type {
+  PlanPreviewRequest,
+  PlanPreviewResponse,
+  RouteInfo,
+  TripFormData,
+  TripPlan,
+  TripPlanResponse,
+  TripPlanUpdateRequest
+} from '@/types'
 
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 
@@ -45,6 +53,16 @@ export async function generateTripPlan(formData: TripFormData): Promise<TripPlan
   } catch (error: any) {
     console.error('生成旅行计划失败:', error)
     throw new Error(error.response?.data?.detail || error.message || '生成旅行计划失败')
+  }
+}
+
+export async function generatePlanPreview(payload: PlanPreviewRequest): Promise<PlanPreviewResponse> {
+  try {
+    const response = await apiClient.post<PlanPreviewResponse>('/api/trip/plan/preview', payload)
+    return response.data
+  } catch (error: any) {
+    console.error('生成规划草案失败:', error)
+    throw new Error(error.response?.data?.detail || error.message || '生成规划草案失败')
   }
 }
 
@@ -183,6 +201,22 @@ export async function updateTripPlan(planId: string, tripPlan: TripPlan, note?: 
   } catch (error: any) {
     console.error('保存旅行计划失败:', error)
     throw new Error(error.response?.data?.detail || error.message || '保存旅行计划失败')
+  }
+}
+
+export async function planMapRoute(payload: {
+  origin_address: string
+  destination_address: string
+  origin_city?: string
+  destination_city?: string
+  route_type?: string
+}): Promise<RouteInfo | null> {
+  try {
+    const response = await apiClient.post<{ success: boolean; data?: RouteInfo | null }>('/api/map/route', payload)
+    return response.data.data || null
+  } catch (error: any) {
+    console.error('路线轨迹加载失败:', error)
+    return null
   }
 }
 

@@ -50,6 +50,23 @@ def get_latest_memory_by_signal(
     return db.scalar(stmt)
 
 
+def get_latest_route_experience_by_card_id(
+    db: Session,
+    *,
+    card_id: str,
+    schema_version: int = 1,
+) -> MemoryItem | None:
+    stmt = (
+        select(MemoryItem)
+        .where(MemoryItem.memory_type == "route_experience")
+        .where(MemoryItem.meta["card_id"].as_string() == card_id)
+        .where(MemoryItem.meta["schema_version"].as_integer() == schema_version)
+        .order_by(MemoryItem.created_at.desc())
+        .limit(1)
+    )
+    return db.scalar(stmt)
+
+
 def update_memory_item(
     db: Session,
     *,

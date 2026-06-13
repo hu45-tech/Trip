@@ -106,11 +106,13 @@ def search_local_events_tool(
     )
     items = list(result.get("items") or [])
     warning = result.get("warning")
+    service_meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
     return {
         "text": _render_tool_text(city, items, warning),
         "items": items,
         "warning": warning,
         "meta": {
+            **service_meta,
             "activation_reason": activation_reason,
             "travel_days": travel_days,
         },

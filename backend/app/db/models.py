@@ -107,6 +107,6 @@ class MemoryEmbedding(Base):
         ForeignKey("memory_items.id", ondelete="CASCADE"),
         primary_key=True,
     )
-    embedding: Mapped[list[float]] = mapped_column(Vector(1536), nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(1024), nullable=False)
 
     memory_item: Mapped["MemoryItem"] = relationship(back_populates="embedding")

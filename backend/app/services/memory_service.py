@@ -5,18 +5,20 @@ import math
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from langchain_openai import OpenAIEmbeddings
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..db.models import MemoryItem
-from ..models.schemas import Attraction, TripPlan, TripRequest
+from ..models.schemas import Attraction, PlanDraft, TripPlan, TripRequest
 from ..repositories.memory_repository import (
     create_memory_item,
     get_latest_memory_by_signal,
+    get_latest_route_experience_by_card_id,
     list_recent_memories,
     mark_memories_used,
     search_memories_by_embedding,
@@ -25,13 +27,36 @@ from ..repositories.memory_repository import (
 )
 
 MEMORY_RETRIEVAL_TYPES = ["preference", "dislike", "habit", "constraint", "summary"]
-EMBEDDING_DIMENSIONS = 1536
+PROFILE_MEMORY_TYPE = "profile"
+PROFILE_SIGNAL = "global_user_profile_v1"
+PROFILE_SCHEMA_VERSION = 1
+DEFAULT_EMBEDDING_DIMENSIONS = 1024
+
+
 @dataclass
 class MemoryDraft:
     memory_type: str
     content: str
     metadata: dict[str, Any]
     weight: float = 1.0
+
+
+def build_inferred_preferences(db: Session, *, request: TripRequest, limit: int = 5) -> tuple[str, list[MemoryItem]]:
+    """Build prompt-ready memory context from the dynamic profile plus relevant evidence."""
+
+    profile_memory = get_user_profile_memory(db)
+    retrieved_memories = retrieve_relevant_memories(db, request=request, limit=limit)
+    return summarize_memory_context(profile_memory, retrieved_memories), retrieved_memories
+
+
+def get_user_profile_memory(db: Session) -> MemoryItem | None:
+    """Return the current dynamic user profile stored in memory_items."""
+
+    profiles = list_recent_memories(db, limit=1, memory_types=[PROFILE_MEMORY_TYPE])
+    profile = profiles[0] if profiles else None
+    if profile is not None:
+        mark_memories_used(db, [profile])
+    return profile
 
 def build_request_query_text(request: TripRequest) -> str:
     return "\n".join(
@@ -125,6 +150,54 @@ def extract_memories_from_request(request: TripRequest) -> list[MemoryDraft]:
     return _deduplicate_memories(memories)
 
 
+def extract_memories_from_plan_preview(
+    request: TripRequest,
+    *,
+    approved_plan_draft: PlanDraft | None,
+    accepted_plan_feedbacks: list[str] | None,
+) -> list[MemoryDraft]:
+    """Extract preference candidates only after the user accepts a Plan Preview draft."""
+
+    feedbacks = [item.strip() for item in (accepted_plan_feedbacks or []) if item and item.strip()]
+    if not feedbacks and not approved_plan_draft:
+        return []
+
+    joined_feedback = "；".join(feedbacks)
+    memories: list[MemoryDraft] = []
+    stable_signals = _extract_plan_feedback_signals(joined_feedback)
+
+    for signal, content, memory_type in stable_signals:
+        memories.append(
+            MemoryDraft(
+                memory_type=memory_type,
+                content=content,
+                metadata={
+                    "source": "plan_preview",
+                    "signal": signal,
+                    "feedbacks": feedbacks,
+                    "city": request.city,
+                },
+                weight=0.88,
+            )
+        )
+
+    if approved_plan_draft and feedbacks and not memories:
+        memories.append(
+            MemoryDraft(
+                memory_type="summary",
+                content=f"用户确认规划草案前提出的修改意见：{joined_feedback}",
+                metadata={
+                    "source": "plan_preview",
+                    "field": "accepted_plan_feedbacks",
+                    "city": request.city,
+                },
+                weight=0.65,
+            )
+        )
+
+    return _select_strong_memories(memories, limit=3)
+
+
 def extract_memories_from_edit(
     previous_plan: TripPlan,
     updated_plan: TripPlan,
@@ -214,7 +287,58 @@ def persist_memories(
     return stored_memories
 
 
+def update_user_profile_from_memories(
+    db: Session,
+    *,
+    memories: list[MemoryDraft],
+    source_trip_plan_id: uuid.UUID | None = None,
+) -> MemoryItem | None:
+    """Update the single dynamic profile after evidence memories are accepted."""
+
+    candidate_memories = [memory for memory in memories if memory.memory_type != PROFILE_MEMORY_TYPE]
+    if not candidate_memories:
+        return None
+
+    existing_profile = get_user_profile_memory(db)
+    profile = _load_profile_payload(existing_profile)
+    profile = _merge_profile_with_memory_drafts(profile, candidate_memories)
+    content = _render_profile_summary(profile)
+    metadata = {
+        "source": "profile",
+        "signal": PROFILE_SIGNAL,
+        "schema_version": PROFILE_SCHEMA_VERSION,
+        "profile": profile,
+    }
+
+    if existing_profile is None:
+        profile_item = create_memory_item(
+            db,
+            memory_type=PROFILE_MEMORY_TYPE,
+            content=content,
+            source_trip_plan_id=source_trip_plan_id,
+            metadata=metadata,
+            weight=1.0,
+        )
+    else:
+        profile_item = update_memory_item(
+            db,
+            memory_item=existing_profile,
+            content=content,
+            metadata=metadata,
+            source_trip_plan_id=source_trip_plan_id,
+            weight=1.0,
+        )
+
+    upsert_memory_embedding(db, memory_item_id=profile_item.id, embedding=embed_text(content))
+    return profile_item
+
+
 def retrieve_relevant_memories(db: Session, *, request: TripRequest, limit: int = 5) -> list[MemoryItem]:
+    recent_candidates = list_recent_memories(db, limit=limit + 1, memory_types=MEMORY_RETRIEVAL_TYPES)
+    if len(recent_candidates) <= limit:
+        mark_memories_used(db, recent_candidates)
+        return recent_candidates
+
     query_embedding = embed_text(build_request_query_text(request))
     memories = search_memories_by_embedding(
         db,
@@ -226,6 +350,18 @@ def retrieve_relevant_memories(db: Session, *, request: TripRequest, limit: int 
         memories = list_recent_memories(db, limit=limit, memory_types=MEMORY_RETRIEVAL_TYPES)
     mark_memories_used(db, memories)
     return memories
+
+
+def summarize_memory_context(profile_memory: MemoryItem | None, memories: list[MemoryItem]) -> str:
+    sections: list[str] = []
+    if profile_memory is not None and profile_memory.content.strip():
+        sections.append(f"用户画像：\n{profile_memory.content.strip()}")
+
+    evidence_summary = summarize_preferences(memories)
+    if evidence_summary:
+        sections.append(f"近期相关证据：\n{evidence_summary}")
+
+    return "\n\n".join(sections)
 
 
 def summarize_preferences(memories: list[MemoryItem]) -> str:
@@ -247,18 +383,69 @@ def summarize_preferences(memories: list[MemoryItem]) -> str:
 
 def embed_text(text: str) -> list[float]:
     settings = get_settings()
-    api_key = settings.llm_api_key
-    if api_key:
-        try:
+    provider = str(getattr(settings, "embedding_provider", "ollama") or "ollama").strip().lower()
+    dimensions = _embedding_dimensions(settings)
+
+    try:
+        if provider == "ollama":
+            vector = _embed_text_with_ollama(text, settings)
+            return _coerce_embedding_vector(vector, dimensions)
+
+        if provider in {"openai", "llm"} and settings.llm_api_key:
             embeddings = OpenAIEmbeddings(
                 model=settings.llm_embedding_model,
-                api_key=api_key,
+                api_key=settings.llm_api_key,
                 base_url=settings.llm_base_url,
             )
-            return embeddings.embed_query(text)
-        except Exception:
-            return _hash_embedding(text)
-    return _hash_embedding(text)
+            return _coerce_embedding_vector(embeddings.embed_query(text), dimensions)
+
+        if provider not in {"hash", "fallback"}:
+            print(f"[MEMORY] Unsupported embedding provider '{provider}', using hash fallback.")
+    except Exception as exc:
+        print(f"[MEMORY] Embedding provider '{provider}' failed, using hash fallback: {exc}")
+
+    return _hash_embedding(text, dimensions)
+
+
+def _embed_text_with_ollama(text: str, settings: Any) -> list[float]:
+    base_url = str(getattr(settings, "embedding_base_url", "") or "http://localhost:11434").rstrip("/")
+    model = str(getattr(settings, "llm_embedding_model", "") or "bge-m3")
+    timeout = float(getattr(settings, "embedding_timeout", 30.0) or 30.0)
+
+    with httpx.Client(timeout=timeout) as client:
+        response = client.post(
+            f"{base_url}/api/embeddings",
+            json={"model": model, "prompt": text},
+        )
+        if response.status_code == 404:
+            response = client.post(
+                f"{base_url}/api/embed",
+                json={"model": model, "input": text},
+            )
+        response.raise_for_status()
+        payload = response.json()
+
+    vector = payload.get("embedding")
+    if vector is None:
+        embeddings = payload.get("embeddings")
+        if isinstance(embeddings, list) and embeddings:
+            vector = embeddings[0]
+    return vector
+
+
+def _coerce_embedding_vector(vector: Any, dimensions: int) -> list[float]:
+    if not isinstance(vector, list):
+        raise ValueError("Embedding response did not contain a vector list")
+
+    coerced = [float(value) for value in vector]
+    if len(coerced) != dimensions:
+        raise ValueError(f"Embedding vector dimension {len(coerced)} does not match expected {dimensions}")
+    return coerced
+
+
+def _embedding_dimensions(settings: Any) -> int:
+    dimensions = int(getattr(settings, "embedding_dimensions", DEFAULT_EMBEDDING_DIMENSIONS) or DEFAULT_EMBEDDING_DIMENSIONS)
+    return dimensions if dimensions > 0 else DEFAULT_EMBEDDING_DIMENSIONS
 
 
 def _deduplicate_memories(memories: list[MemoryDraft]) -> list[MemoryDraft]:
@@ -279,6 +466,205 @@ def _select_strong_memories(memories: list[MemoryDraft], *, limit: int) -> list[
     return deduplicated[:limit]
 
 
+def _default_profile_payload() -> dict[str, Any]:
+    return {
+        "pace": {"value": None, "confidence": 0.0, "evidence": []},
+        "transportation": {"value": None, "confidence": 0.0, "evidence": []},
+        "accommodation": {"value": None, "confidence": 0.0, "evidence": []},
+        "interests": [],
+        "dislikes": [],
+        "constraints": [],
+        "updated_at": None,
+    }
+
+
+def _load_profile_payload(profile_memory: MemoryItem | None) -> dict[str, Any]:
+    if profile_memory is None or not isinstance(profile_memory.meta, dict):
+        return _default_profile_payload()
+
+    payload = profile_memory.meta.get("profile")
+    if not isinstance(payload, dict):
+        return _default_profile_payload()
+
+    profile = _default_profile_payload()
+    for key, value in payload.items():
+        if key in profile:
+            profile[key] = value
+    return profile
+
+
+def _merge_profile_with_memory_drafts(profile: dict[str, Any], memories: list[MemoryDraft]) -> dict[str, Any]:
+    next_profile = _load_profile_payload_like(profile)
+    for memory in memories:
+        content = memory.content
+        metadata = memory.metadata or {}
+        signal = str(metadata.get("signal") or "")
+
+        if memory.memory_type == "preference":
+            _extend_unique(next_profile["interests"], _extract_interest_terms(memory))
+        if memory.memory_type == "dislike":
+            _extend_unique(next_profile["dislikes"], _extract_dislike_terms(content))
+        if memory.memory_type == "constraint":
+            _extend_unique(next_profile["constraints"], _extract_constraint_terms(content))
+
+        if signal in {"pace_relaxed", "prefer_relaxed_pace", "prefer_less_walking"}:
+            _set_profile_axis(next_profile, "pace", "relaxed", 0.12, content)
+            if signal == "prefer_less_walking":
+                _extend_unique(next_profile["dislikes"], ["长时间步行", "频繁转场"])
+        elif signal == "pace_dense":
+            _set_profile_axis(next_profile, "pace", "dense", 0.08, content)
+        elif signal == "prefer_transit_accessible_hotel":
+            _set_profile_axis(next_profile, "accommodation", "near_subway_or_transit_accessible", 0.12, content)
+            _extend_unique(next_profile["constraints"], ["住宿或活动区域交通方便"])
+        elif signal == "prefer_family_friendly":
+            _extend_unique(next_profile["interests"], ["亲子"])
+        elif signal == "prefer_budget_control":
+            _extend_unique(next_profile["constraints"], ["预算控制", "性价比"])
+        elif signal == "prefer_nature":
+            _extend_unique(next_profile["interests"], ["自然风光"])
+        elif signal == "prefer_culture":
+            _extend_unique(next_profile["interests"], ["历史文化"])
+        elif signal == "avoid_dense_culture":
+            _extend_unique(next_profile["dislikes"], ["密集文化参观"])
+
+        if metadata.get("field") == "transportation":
+            _set_profile_axis(next_profile, "transportation", _normalize_profile_value(content), 0.06, content)
+        if metadata.get("field") == "accommodation":
+            _set_profile_axis(next_profile, "accommodation", _normalize_profile_value(content), 0.06, content)
+        if isinstance(metadata.get("preferences"), list):
+            _extend_unique(next_profile["interests"], [str(item) for item in metadata["preferences"] if str(item).strip()])
+
+    next_profile["updated_at"] = datetime.now(UTC).isoformat()
+    return next_profile
+
+
+def _load_profile_payload_like(payload: dict[str, Any]) -> dict[str, Any]:
+    profile = _default_profile_payload()
+    for key in ("pace", "transportation", "accommodation"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            profile[key] = {
+                "value": value.get("value"),
+                "confidence": float(value.get("confidence") or 0.0),
+                "evidence": list(value.get("evidence") or []),
+            }
+    for key in ("interests", "dislikes", "constraints"):
+        value = payload.get(key)
+        profile[key] = list(value or []) if isinstance(value, list) else []
+    profile["updated_at"] = payload.get("updated_at")
+    return profile
+
+
+def _set_profile_axis(profile: dict[str, Any], axis: str, value: str, confidence_delta: float, evidence: str) -> None:
+    current = profile.get(axis)
+    if not isinstance(current, dict):
+        current = {"value": None, "confidence": 0.0, "evidence": []}
+        profile[axis] = current
+
+    if current.get("value") and current.get("value") != value:
+        confidence_delta *= 0.6
+    current["value"] = value
+    current["confidence"] = min(1.0, float(current.get("confidence") or 0.0) + confidence_delta)
+    evidence_items = list(current.get("evidence") or [])
+    brief = evidence.strip()
+    if brief and brief not in evidence_items:
+        evidence_items.append(brief[:80])
+    current["evidence"] = evidence_items[-5:]
+
+
+def _extract_interest_terms(memory: MemoryDraft) -> list[str]:
+    preferences = memory.metadata.get("preferences")
+    terms: list[str] = []
+    if isinstance(preferences, list):
+        terms.extend(str(item) for item in preferences if str(item).strip())
+
+    content = memory.content
+    for keyword in ["自然风光", "历史文化", "美食", "购物", "艺术", "休闲", "亲子"]:
+        if keyword in content:
+            terms.append(keyword)
+    return terms
+
+
+def _extract_dislike_terms(content: str) -> list[str]:
+    terms = []
+    if any(keyword in content for keyword in ["密集", "过于密集", "太赶"]):
+        terms.append("过密行程")
+    if any(keyword in content for keyword in ["步行", "走路"]):
+        terms.append("长时间步行")
+    return terms
+
+
+def _extract_constraint_terms(content: str) -> list[str]:
+    terms = []
+    if "预算" in content:
+        terms.append("预算控制")
+    if any(keyword in content for keyword in ["少走路", "步行", "转场"]):
+        terms.append("减少步行与转场")
+    if any(keyword in content for keyword in ["靠近地铁", "交通方便"]):
+        terms.append("交通方便")
+    return terms
+
+
+def _normalize_profile_value(text: str) -> str:
+    cleaned = text.strip().replace("用户通常倾向使用", "").replace("作为主要交通方式。", "")
+    cleaned = cleaned.replace("用户住宿偏好接近", "").replace("。", "")
+    return cleaned.strip()[:48] or text.strip()[:48]
+
+
+def _extend_unique(target: list[Any], items: list[str]) -> None:
+    for item in items:
+        normalized = item.strip()
+        if normalized and normalized not in target:
+            target.append(normalized)
+    del target[8:]
+
+
+def _render_profile_summary(profile: dict[str, Any]) -> str:
+    lines: list[str] = []
+    pace = (profile.get("pace") or {}).get("value")
+    transportation = (profile.get("transportation") or {}).get("value")
+    accommodation = (profile.get("accommodation") or {}).get("value")
+    interests = [str(item) for item in profile.get("interests", []) if str(item).strip()]
+    dislikes = [str(item) for item in profile.get("dislikes", []) if str(item).strip()]
+    constraints = [str(item) for item in profile.get("constraints", []) if str(item).strip()]
+
+    if pace:
+        pace_text = "偏轻松、避免过满行程" if pace == "relaxed" else "能接受较充实的行程"
+        lines.append(f"- 节奏：{pace_text}")
+    if transportation:
+        lines.append(f"- 交通：倾向 {transportation}")
+    if accommodation:
+        accommodation_text = "交通方便、靠近地铁或公共交通" if accommodation == "near_subway_or_transit_accessible" else accommodation
+        lines.append(f"- 住宿：偏好 {accommodation_text}")
+    if interests:
+        lines.append(f"- 兴趣：{'、'.join(interests[:6])}")
+    if dislikes:
+        lines.append(f"- 不喜欢：{'、'.join(dislikes[:5])}")
+    if constraints:
+        lines.append(f"- 约束：{'、'.join(constraints[:5])}")
+
+    return "\n".join(lines) if lines else "- 暂无稳定用户画像。"
+
+
+def _extract_plan_feedback_signals(text: str) -> list[tuple[str, str, str]]:
+    if not text.strip():
+        return []
+
+    signals: list[tuple[str, str, str]] = []
+    if any(keyword in text for keyword in ["少走路", "别走太多", "不要走太多", "步行少"]):
+        signals.append(("prefer_less_walking", "用户在确认规划前强调少走路，偏好减少步行与转场。", "habit"))
+    if any(keyword in text for keyword in ["不要太满", "别太满", "别太赶", "不要太赶", "慢节奏", "轻松"]):
+        signals.append(("prefer_relaxed_pace", "用户在确认规划前强调轻松节奏，不喜欢过满或过赶的行程。", "habit"))
+    if any(keyword in text for keyword in ["靠近地铁", "地铁附近", "近地铁", "交通方便"]):
+        signals.append(("prefer_transit_accessible_hotel", "用户偏好交通方便、靠近地铁的住宿或活动区域。", "preference"))
+    if any(keyword in text for keyword in ["亲子", "带娃", "小孩", "儿童"]):
+        signals.append(("prefer_family_friendly", "用户偏好亲子友好、适合儿童的旅行安排。", "preference"))
+    if any(keyword in text for keyword in ["预算", "便宜", "省钱", "性价比"]):
+        signals.append(("prefer_budget_control", "用户在确认规划前强调预算控制与性价比。", "constraint"))
+
+    return signals
+
+
 def _store_memory(
     db: Session,
     *,
@@ -287,6 +673,25 @@ def _store_memory(
 ) -> MemoryItem:
     signal = memory.metadata.get("signal")
     source = memory.metadata.get("source")
+    if memory.memory_type == "route_experience":
+        card_id = str(memory.metadata.get("card_id") or "")
+        schema_version = int(memory.metadata.get("schema_version") or 1)
+        if card_id:
+            existing_memory = get_latest_route_experience_by_card_id(
+                db,
+                card_id=card_id,
+                schema_version=schema_version,
+            )
+            if existing_memory is not None:
+                return update_memory_item(
+                    db,
+                    memory_item=existing_memory,
+                    content=memory.content,
+                    metadata=memory.metadata,
+                    source_trip_plan_id=source_trip_plan_id,
+                    weight=memory.weight,
+                )
+
     if source == "edit" and signal:
         existing_memory = get_latest_memory_by_signal(
             db,
@@ -400,7 +805,7 @@ def _extract_primary_accommodation(plan: TripPlan) -> str | None:
     return None
 
 
-def _hash_embedding(text: str, dimensions: int = EMBEDDING_DIMENSIONS) -> list[float]:
+def _hash_embedding(text: str, dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS) -> list[float]:
     vector = [0.0] * dimensions
     tokens = re.findall(r"\w+|[\u4e00-\u9fff]", text.lower())
     if not tokens:

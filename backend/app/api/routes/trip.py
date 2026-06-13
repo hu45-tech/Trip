@@ -3,16 +3,24 @@
 import asyncio
 import json
 from datetime import date
+from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from ...agents.trip_planner_agent_langgraph import get_trip_planner_agent
+from ...agents.trip_planner_agent import get_trip_planner_agent
 from ...config import get_settings
-from ...db.session import get_db
-from ...models.schemas import TripPlan, TripPlanResponse, TripPlanUpdateRequest, TripRequest
+from ...db.session import SessionLocal, get_db
+from ...models.schemas import (
+    PlanPreviewRequest,
+    PlanPreviewResponse,
+    TripPlan,
+    TripPlanResponse,
+    TripPlanUpdateRequest,
+    TripRequest,
+)
 from ...repositories.trip_repository import (
     create_trip_plan,
     create_trip_plan_version,
@@ -21,15 +29,21 @@ from ...repositories.trip_repository import (
 )
 from ...services.scheduler_service import ScheduleConfig, schedule_day_plan
 from ...services.memory_service import (
+    build_inferred_preferences,
+    extract_memories_from_plan_preview,
     extract_memories_from_edit,
     extract_memories_from_request,
     persist_memories,
-    retrieve_relevant_memories,
-    summarize_preferences,
+    update_user_profile_from_memories,
 )
+from ...services.plan_preview_service import generate_plan_draft
+from ...services.route_experience_service import extract_route_experience_memories
 
 router = APIRouter(prefix="/trip", tags=["旅行规划"])
 settings = get_settings()
+MAX_GENERATION_REQUEST_MEMORIES = 3
+MAX_GENERATION_PLAN_PREVIEW_MEMORIES = 2
+MAX_GENERATION_ROUTE_EXPERIENCE_MEMORIES = 3
 
 
 def _parse_iso_date(value: str) -> date:
@@ -62,13 +76,123 @@ def _sse(event: str, data: dict[str, object]) -> str:
     return f"event: {event}\ndata: {payload}\n\n"
 
 
+def _select_memories_for_generation_persist(memories: list[Any], *, limit: int) -> list[Any]:
+    return sorted(
+        memories,
+        key=lambda item: float(getattr(item, "weight", 1.0) or 0.0),
+        reverse=True,
+    )[:limit]
+
+
+def _persist_generation_memories_task(
+    request_payload: dict[str, object],
+    source_trip_plan_id: UUID,
+    plan_payload: dict[str, object] | None = None,
+) -> None:
+    """Persist slow embedding-backed memories after the plan response is sent."""
+
+    db = SessionLocal()
+    try:
+        request = TripRequest.model_validate(request_payload)
+        request_memories = _select_memories_for_generation_persist(
+            extract_memories_from_request(request),
+            limit=MAX_GENERATION_REQUEST_MEMORIES,
+        )
+        if settings.rag_debug:
+            _rag_debug_log(f"request_memories_count={len(request_memories)}")
+            for index, memory in enumerate(request_memories, start=1):
+                signal = str(memory.metadata.get("signal", "-"))
+                _rag_debug_log(
+                    f"request_memory[{index}] type={memory.memory_type} signal={signal} content={memory.content}"
+                )
+
+        persisted_request_memories = persist_memories(
+            db,
+            memories=request_memories,
+            source_trip_plan_id=source_trip_plan_id,
+        )
+        _rag_debug_log(f"persisted_request_memories={len(persisted_request_memories)}")
+
+        plan_preview_memories = _select_memories_for_generation_persist(
+            extract_memories_from_plan_preview(
+                request,
+                approved_plan_draft=request.approved_plan_draft,
+                accepted_plan_feedbacks=request.accepted_plan_feedbacks,
+            ),
+            limit=MAX_GENERATION_PLAN_PREVIEW_MEMORIES,
+        )
+        persisted_plan_preview_memories = persist_memories(
+            db,
+            memories=plan_preview_memories,
+            source_trip_plan_id=source_trip_plan_id,
+        )
+        _rag_debug_log(f"persisted_plan_preview_memories={len(persisted_plan_preview_memories)}")
+
+        profile_item = update_user_profile_from_memories(
+            db,
+            memories=[*request_memories, *plan_preview_memories],
+            source_trip_plan_id=source_trip_plan_id,
+        )
+        _rag_debug_log(f"profile_updated={bool(profile_item)}")
+
+        if isinstance(plan_payload, dict):
+            route_experience_memories = _select_memories_for_generation_persist(
+                extract_route_experience_memories(
+                    request,
+                    plan_payload,
+                    plan_payload.get("agent_diagnostics") if isinstance(plan_payload.get("agent_diagnostics"), dict) else None,
+                ),
+                limit=MAX_GENERATION_ROUTE_EXPERIENCE_MEMORIES,
+            )
+            persisted_route_experience_memories = persist_memories(
+                db,
+                memories=route_experience_memories,
+                source_trip_plan_id=source_trip_plan_id,
+            )
+            _rag_debug_log(f"persisted_route_experience_memories={len(persisted_route_experience_memories)}")
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        print(f"[MEMORY] 后台持久化生成记忆失败: {exc}", flush=True)
+        import traceback
+
+        traceback.print_exc()
+    finally:
+        db.close()
+
+
+@router.post(
+    "/plan/preview",
+    response_model=PlanPreviewResponse,
+    summary="生成规划草案",
+    description="在完整工具查询和行程生成前，生成或修订可确认的轻量规划草案",
+)
+async def preview_trip_plan(request: PlanPreviewRequest):
+    """Generate a lightweight Plan Preview draft without persisting memory."""
+    try:
+        draft = await asyncio.to_thread(
+            generate_plan_draft,
+            request.trip_request,
+            previous_plan_draft=request.previous_plan_draft,
+            user_feedback=request.user_feedback,
+        )
+        return PlanPreviewResponse(success=True, message="规划草案生成成功", data=draft)
+    except Exception as e:
+        print(f"生成规划草案失败: {str(e)}", flush=True)
+        raise HTTPException(status_code=500, detail=f"生成规划草案失败: {str(e)}")
+
+
 @router.post(
     "/plan",
     response_model=TripPlanResponse,
     summary="生成旅行计划",
     description="根据用户输入的旅行需求生成详细的旅行计划",
 )
-async def plan_trip(request: TripRequest, db: Session = Depends(get_db)):
+async def plan_trip(
+    request: TripRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """生成旅行计划并持久化到数据库。"""
     try:
         print(f"\n{'='*60}", flush=True)
@@ -78,8 +202,7 @@ async def plan_trip(request: TripRequest, db: Session = Depends(get_db)):
         print(f"   天数: {request.travel_days}", flush=True)
         print(f"{'='*60}\n", flush=True)
 
-        retrieved_memories = retrieve_relevant_memories(db, request=request, limit=5)
-        inferred_preferences = summarize_preferences(retrieved_memories)
+        inferred_preferences, retrieved_memories = build_inferred_preferences(db, request=request, limit=5)
         
         if settings.rag_debug:
             _rag_debug_log(f"retrieved_memories_count={len(retrieved_memories)}")
@@ -124,20 +247,12 @@ async def plan_trip(request: TripRequest, db: Session = Depends(get_db)):
             source="generated",
             plan_payload=plan_payload,
         )
-        request_memories = extract_memories_from_request(request)
-        if settings.rag_debug:
-            _rag_debug_log(f"request_memories_count={len(request_memories)}")
-            for index, memory in enumerate(request_memories, start=1):
-                signal = str(memory.metadata.get("signal", "-"))
-                _rag_debug_log(
-                    f"request_memory[{index}] type={memory.memory_type} signal={signal} content={memory.content}"
-                )
-        persisted_request_memories = persist_memories(
-            db,
-            memories=request_memories,
-            source_trip_plan_id=trip_record.id,
+        background_tasks.add_task(
+            _persist_generation_memories_task,
+            request_payload,
+            trip_record.id,
+            plan_payload,
         )
-        _rag_debug_log(f"persisted_request_memories={len(persisted_request_memories)}")
         db.commit()
 
         return TripPlanResponse(
@@ -161,7 +276,11 @@ async def plan_trip(request: TripRequest, db: Session = Depends(get_db)):
     summary="流式生成旅行计划",
     description="以 SSE 方式返回规划进度和最终旅行计划",
 )
-async def plan_trip_stream(request: TripRequest, db: Session = Depends(get_db)):
+async def plan_trip_stream(
+    request: TripRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """流式生成旅行计划（SSE）。"""
 
     async def event_generator():
@@ -182,8 +301,7 @@ async def plan_trip_stream(request: TripRequest, db: Session = Depends(get_db)):
                 "progress",
                 {"step": "retrieving_memory", "percent": 15, "message": "正在检索历史偏好"},
             )
-            retrieved_memories = retrieve_relevant_memories(db, request=request, limit=5)
-            inferred_preferences = summarize_preferences(retrieved_memories)
+            inferred_preferences, retrieved_memories = build_inferred_preferences(db, request=request, limit=5)
             if settings.rag_debug:
                 _rag_debug_log(f"retrieved_memories_count={len(retrieved_memories)}")
                 for index, memory in enumerate(retrieved_memories, start=1):
@@ -217,7 +335,7 @@ async def plan_trip_stream(request: TripRequest, db: Session = Depends(get_db)):
 
             yield _sse(
                 "progress",
-                {"step": "persisting", "percent": 75, "message": "正在保存行程与记忆"},
+                {"step": "persisting", "percent": 75, "message": "正在保存行程"},
             )
             trip_record = create_trip_plan(
                 db,
@@ -235,20 +353,12 @@ async def plan_trip_stream(request: TripRequest, db: Session = Depends(get_db)):
                 source="generated",
                 plan_payload=plan_payload,
             )
-            request_memories = extract_memories_from_request(request)
-            if settings.rag_debug:
-                _rag_debug_log(f"request_memories_count={len(request_memories)}")
-                for index, memory in enumerate(request_memories, start=1):
-                    signal = str(memory.metadata.get("signal", "-"))
-                    _rag_debug_log(
-                        f"request_memory[{index}] type={memory.memory_type} signal={signal} content={memory.content}"
-                    )
-            persisted_request_memories = persist_memories(
-                db,
-                memories=request_memories,
-                source_trip_plan_id=trip_record.id,
+            background_tasks.add_task(
+                _persist_generation_memories_task,
+                request_payload,
+                trip_record.id,
+                plan_payload,
             )
-            _rag_debug_log(f"persisted_request_memories={len(persisted_request_memories)}")
             db.commit()
 
             done_payload = TripPlanResponse(
@@ -276,6 +386,7 @@ async def plan_trip_stream(request: TripRequest, db: Session = Depends(get_db)):
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+        background=background_tasks,
     )
 
 
@@ -401,6 +512,12 @@ async def update_trip(plan_id: UUID, request: TripPlanUpdateRequest, db: Session
             source_trip_plan_id=plan_id,
         )
         _rag_debug_log(f"persisted_edit_memories={len(persisted_edit_memories)}")
+        profile_item = update_user_profile_from_memories(
+            db,
+            memories=edit_memories,
+            source_trip_plan_id=plan_id,
+        )
+        _rag_debug_log(f"profile_updated={bool(profile_item)}")
         db.commit()
 
         return TripPlanResponse(
