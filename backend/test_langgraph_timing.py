@@ -12,7 +12,7 @@ os.environ.setdefault("DEBUG", "false")
 BACKEND_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(BACKEND_ROOT))
 
-from app.agents.trip_planner_agent import _timed_node  # noqa: E402
+from app.graph.trip_planner import _timed_node  # noqa: E402
 
 
 class LangGraphTimingTests(unittest.TestCase):

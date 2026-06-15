@@ -54,6 +54,13 @@ class Settings(BaseSettings):
     embedding_timeout: float = 5.0
     llm_embedding_model: str = "bge-m3"
     info_gathering_use_llm: bool = False
+    memory_curator_use_llm: bool = True
+    memory_curator_model: str = ""
+    memory_curator_min_weight: float = 0.15
+    travel_orchestrator_use_llm: bool = True
+    travel_orchestrator_model: str = ""
+    info_scout_use_llm: bool = True
+    route_strategist_use_llm: bool = True
     rag_debug: bool = False
     schedule_use_mcp_route: bool = False
     predicthq_api_key: str = ""
@@ -66,7 +73,18 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/trip_planner"
     database_echo: bool = False
 
-    @field_validator("debug", "info_gathering_use_llm", "rag_debug", "schedule_use_mcp_route", "database_echo", mode="before")
+    @field_validator(
+        "debug",
+        "info_gathering_use_llm",
+        "memory_curator_use_llm",
+        "travel_orchestrator_use_llm",
+        "info_scout_use_llm",
+        "route_strategist_use_llm",
+        "rag_debug",
+        "schedule_use_mcp_route",
+        "database_echo",
+        mode="before",
+    )
     @classmethod
     def parse_bool_like(cls, value):
         """Accept shell-style truthy/falsy strings and tolerate release/dev labels."""

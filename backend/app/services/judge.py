@@ -18,8 +18,6 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 from pydantic import ValidationError
 
@@ -172,6 +170,9 @@ def _judge_with_llm(
     api_key = settings.llm_api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("Missing LLM API key")
+
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_openai import ChatOpenAI
 
     # Hard schema constraint passed to the model endpoint (when provider supports it).
     response_format = {

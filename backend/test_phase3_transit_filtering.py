@@ -13,7 +13,7 @@ os.environ.setdefault("DEBUG", "false")
 BACKEND_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(BACKEND_ROOT))
 
-from app.agents.graph_nodes import (  # noqa: E402
+from app.graph.nodes import (  # noqa: E402
     estimate_transit_time_node,
     info_gathering_agent_node,
     merge_tool_result_node,
@@ -89,13 +89,13 @@ class CapturingLLM:
 class TransitPhase3Tests(unittest.TestCase):
     def build_request(self, *, free_text: str = "") -> TripRequest:
         return TripRequest(
-            city="上海",
+            city="\u4e0a\u6d77",
             start_date="2026-04-20",
             end_date="2026-04-20",
             travel_days=1,
-            transportation="公共交通",
-            accommodation="经济型酒店",
-            preferences=["展览", "城市漫步"],
+            transportation="public transit",
+            accommodation="budget hotel",
+            preferences=["exhibition", "city walk"],
             free_text_input=free_text,
         )
 
@@ -124,14 +124,14 @@ class TransitPhase3Tests(unittest.TestCase):
             },
             "gathered_context": {
                 "attractions": [
-                    {"name": "Bund", "address": "黄浦区中山东一路1号"},
-                    {"name": "Museum", "address": "浦东新区世纪大道100号"},
-                    {"name": "Gallery", "address": "徐汇区复兴中路10号"},
-                    {"name": "Park", "address": "静安区南京西路200号"},
+                    {"name": "Bund", "address": "Huangpu Road 1"},
+                    {"name": "Museum", "address": "Century Avenue 100"},
+                    {"name": "Gallery", "address": "Fuxing Road 10"},
+                    {"name": "Park", "address": "Nanjing West Road 200"},
                 ],
                 "weather": None,
                 "hotels": [
-                    {"name": "Jingan Hotel", "address": "静安区北京西路1号"},
+                    {"name": "Jingan Hotel", "address": "Beijing West Road 1"},
                 ],
                 "local_events": [],
                 "transit_evidence": [],
@@ -168,12 +168,12 @@ class TransitPhase3Tests(unittest.TestCase):
         state["gathered_context"]["local_events"] = [
             {
                 "name": "Night Concert",
-                "category": "演出",
+                "category": "婕斿嚭",
                 "date": "2026-04-20",
                 "time_window": "19:00-21:00",
-                "address": "黄浦区延安东路1号",
+                "address": "Yanan East Road 1",
                 "description": "Evening show",
-                "interest_match_terms": ["演出"],
+                "interest_match_terms": ["婕斿嚭"],
                 "conflict_status": "feasible",
                 "conflict_reason": "No obvious schedule conflict was detected.",
             }
@@ -183,16 +183,16 @@ class TransitPhase3Tests(unittest.TestCase):
 
     @patch("app.agents.tools.transit_tool.get_amap_service", return_value=FakeAmapService(duration=70))
     def test_estimate_transit_time_builds_drop_evidence_and_notes(self, _amap):
-        state = self.base_state(free_text="尽量轻松一些，不折腾")
+        state = self.base_state(free_text="Prefer relaxed pace and fewer transfers")
         state["gathered_context"]["local_events"] = [
             {
                 "name": "Night Concert",
-                "category": "演出",
+                "category": "婕斿嚭",
                 "date": "2026-04-20",
                 "time_window": "19:00-21:00",
-                "address": "黄浦区延安东路1号",
+                "address": "Yanan East Road 1",
                 "description": "Evening show",
-                "interest_match_terms": ["演出"],
+                "interest_match_terms": ["婕斿嚭"],
                 "conflict_status": "feasible",
                 "conflict_reason": "No obvious schedule conflict was detected.",
             }
@@ -223,12 +223,12 @@ class TransitPhase3Tests(unittest.TestCase):
         state["gathered_context"]["local_events"] = [
             {
                 "name": "Night Concert",
-                "category": "演出",
+                "category": "婕斿嚭",
                 "date": "2026-04-20",
                 "time_window": "19:00-21:00",
-                "address": "黄浦区延安东路1号",
+                "address": "Yanan East Road 1",
                 "description": "Evening show",
-                "interest_match_terms": ["演出"],
+                "interest_match_terms": ["婕斿嚭"],
                 "conflict_status": "feasible",
                 "conflict_reason": "No obvious schedule conflict was detected.",
             }
@@ -249,10 +249,10 @@ class TransitPhase3Tests(unittest.TestCase):
                 "reason": "Travel time too long for same-day plan",
             }
         ]
-        state["candidate_filter_notes"] = ["Bund -> Museum 通勤 75 分钟，建议从同日候选中剔除。"]
+        state["candidate_filter_notes"] = ["Bund -> Museum transit 75 minutes; recommend dropping from same-day candidates."]
         llm = CapturingLLM()
 
-        with patch("app.agents.graph_nodes.create_llm", return_value=llm):
+        with patch("app.graph.nodes.create_llm", return_value=llm):
             plan_trip_node(state)
 
         user_query = llm.messages[1].content
@@ -264,23 +264,23 @@ class TransitPhase3Tests(unittest.TestCase):
         state["gathered_context"]["local_events"] = [
             {
                 "name": "Night Concert",
-                "category": "演出",
+                "category": "婕斿嚭",
                 "date": "2026-04-20",
                 "time_window": "19:00-21:00",
-                "address": "黄浦区延安东路1号",
+                "address": "Yanan East Road 1",
                 "description": "Evening show",
-                "interest_match_terms": ["演出"],
+                "interest_match_terms": ["婕斿嚭"],
                 "conflict_status": "feasible",
                 "conflict_reason": "No obvious schedule conflict was detected.",
             },
             {
                 "name": "Day Exhibition",
-                "category": "展览",
+                "category": "灞曡",
                 "date": "2026-04-20",
                 "time_window": "10:00-12:00",
-                "address": "徐汇区复兴中路10号",
+                "address": "Fuxing Road 10",
                 "description": "Daytime exhibition",
-                "interest_match_terms": ["展览"],
+                "interest_match_terms": ["灞曡"],
                 "conflict_status": "feasible",
                 "conflict_reason": "No obvious schedule conflict was detected.",
             },
@@ -296,7 +296,7 @@ class TransitPhase3Tests(unittest.TestCase):
         ]
         llm = CapturingLLM()
 
-        with patch("app.agents.graph_nodes.create_llm", return_value=llm):
+        with patch("app.graph.nodes.create_llm", return_value=llm):
             plan_trip_node(state)
 
         user_query = llm.messages[1].content

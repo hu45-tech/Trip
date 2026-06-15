@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from langchain_openai import OpenAIEmbeddings
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -25,6 +24,7 @@ from ..repositories.memory_repository import (
     update_memory_item,
     upsert_memory_embedding,
 )
+from .memory_curator_agent import memory_item_to_candidate
 
 MEMORY_RETRIEVAL_TYPES = ["preference", "dislike", "habit", "constraint", "summary"]
 PROFILE_MEMORY_TYPE = "profile"
@@ -47,6 +47,18 @@ def build_inferred_preferences(db: Session, *, request: TripRequest, limit: int 
     profile_memory = get_user_profile_memory(db)
     retrieved_memories = retrieve_relevant_memories(db, request=request, limit=limit)
     return summarize_memory_context(profile_memory, retrieved_memories), retrieved_memories
+
+
+def collect_memory_candidates(db: Session, *, request: TripRequest, limit: int = 5) -> tuple[list[dict[str, Any]], list[MemoryItem]]:
+    """Return raw behavior memory candidates for the graph-level Memory Curator Agent."""
+
+    profile_memory = get_user_profile_memory(db)
+    retrieved_memories = retrieve_relevant_memories(db, request=request, limit=limit)
+    candidates = []
+    if profile_memory is not None:
+        candidates.append(memory_item_to_candidate(profile_memory))
+    candidates.extend(memory_item_to_candidate(memory) for memory in retrieved_memories)
+    return candidates, retrieved_memories
 
 
 def get_user_profile_memory(db: Session) -> MemoryItem | None:
@@ -392,6 +404,8 @@ def embed_text(text: str) -> list[float]:
             return _coerce_embedding_vector(vector, dimensions)
 
         if provider in {"openai", "llm"} and settings.llm_api_key:
+            from langchain_openai import OpenAIEmbeddings
+
             embeddings = OpenAIEmbeddings(
                 model=settings.llm_embedding_model,
                 api_key=settings.llm_api_key,

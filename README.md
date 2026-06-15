@@ -167,8 +167,6 @@ python backend/test_phase3_transit_filtering.py
 python -m unittest discover backend -p "test_*.py"
 ```
 
-`backend/test_langgraph.py` 更接近手工端到端脚本，可能触发真实 LLM/API 链路，不建议作为快速单元回归条件。
-
 ## 关键文档
 
 - `PROJECT_INTRODUCTION.md`：当前架构、pipeline、RAG、状态与能力封装说明。

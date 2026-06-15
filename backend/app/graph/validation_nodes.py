@@ -1,9 +1,9 @@
 """验证节点：时间冲突检测和预算限制检查"""
 
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List
 from datetime import datetime, timedelta
-from .graph_state import TripPlannerState
-from ..models.schemas import Conflict, BudgetUsage, TimelineItem
+from .state import TripPlannerState
+from ..models.schemas import TimelineItem
 
 
 def check_time_conflicts_node(state: TripPlannerState) -> Dict[str, Any]:
@@ -25,7 +25,6 @@ def check_time_conflicts_node(state: TripPlannerState) -> Dict[str, Any]:
     
     for day in final_plan.get("days", []):
         day_index = day.get("day_index", 0)
-        day_date = day.get("date", "")
         
         # 检查景点数量
         attractions = day.get("attractions", [])

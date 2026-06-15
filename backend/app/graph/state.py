@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+import operator
+from typing import Annotated, Any, Literal, TypedDict
 
 from ..models.schemas import TripRequest
 
@@ -82,11 +83,22 @@ class EvidenceFactState(TypedDict, total=False):
     warning: str | None
 
 
+class InfoScoutToolWorkerResult(TypedDict, total=False):
+    """One tool worker result emitted from a Send fan-out."""
+
+    plan_id: int
+    call_id: str
+    stage_index: int
+    tool_name: AllowedInfoToolName
+    tool_result: ToolResult
+
+
 class DecisionLedgerEntryState(TypedDict, total=False):
     """Structured audit trail entry explaining why the graph made a decision."""
 
     ledger_id: str
     decision_type: Literal[
+        "actor_run_decision",
         "tool_call_decision",
         "candidate_filter_decision",
         "schedule_adjustment_decision",
@@ -100,6 +112,24 @@ class DecisionLedgerEntryState(TypedDict, total=False):
     affected_items: list[str]
     evidence_fact_ids: list[str]
     inputs: dict[str, Any]
+    created_at: str
+
+
+class ActorRunState(TypedDict, total=False):
+    """Unified public trace unit emitted by each graph actor."""
+
+    actor_run_id: str
+    actor_name: str
+    goal: str
+    summary: str
+    reason: str
+    status: str
+    decision: dict[str, Any]
+    evidence_refs: list[str]
+    confidence: float | None
+    evaluation_mode: str | None
+    next_actor_hint: str | None
+    current_step: str | None
     created_at: str
 
 
@@ -141,6 +171,13 @@ class WorkingContextState(TypedDict, total=False):
 
     trip: dict[str, Any]
     constraints: dict[str, Any]
+    memory_context: dict[str, Any]
+    travel_orchestration: dict[str, Any]
+    info_scout: dict[str, Any]
+    route_strategy: dict[str, Any]
+    scheduler: dict[str, Any]
+    quality_report: dict[str, Any]
+    actor_runs: list[ActorRunState]
     confirmed_plan: dict[str, Any] | None
     accepted_feedbacks: list[str]
     collection_status: dict[str, Any]
@@ -206,6 +243,20 @@ class TripPlannerState(TypedDict, total=False):
     request: TripRequest
     inferred_preferences: str | None
     memory_summary: str
+    memory_candidates: list[dict[str, Any]]
+    memory_context: dict[str, Any]
+    travel_orchestration: dict[str, Any]
+    info_scout_plan: dict[str, Any]
+    info_scout_plan_id: int
+    info_scout_stage_index: int
+    info_scout_worker_call: dict[str, Any] | None
+    info_scout_worker_results: Annotated[list[InfoScoutToolWorkerResult], operator.add]
+    info_scout_processed_call_ids: list[str]
+    route_strategy: dict[str, Any]
+    scheduled_plan: dict[str, Any] | None
+    quality_report: dict[str, Any]
+    actor_runs: list[ActorRunState]
+    quality_attempts: int
     base_constraints: dict[str, Any]
 
     # Legacy collection fields kept for compatibility during migration
@@ -221,6 +272,8 @@ class TripPlannerState(TypedDict, total=False):
     route_decision_points: list[RouteDecisionPointState]
     route_experience_cards: list[RouteExperienceCardState]
     decision_ledger: list[DecisionLedgerEntryState]
+    decision_log: list[dict[str, Any]]
+    warnings: list[str]
     working_context: WorkingContextState
     context_summary: str
     last_tool_result: ToolResult | None

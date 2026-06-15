@@ -159,7 +159,7 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
                 "start_time": base_time,
                 "end_time": "10:10",
                 "activity_type": "meal",
-                "activity_name": "早餐",
+                "activity_name": "鏃╅",
                 "duration": 40,
                 "cost": 25,
             },
@@ -167,7 +167,7 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
                 "start_time": "10:40",
                 "end_time": "12:10",
                 "activity_type": "attraction",
-                "activity_name": f"{request.city}地标景点A{index + 1}",
+                "activity_name": f"{request.city}鍦版爣鏅偣A{index + 1}",
                 "duration": 90,
                 "cost": 60,
             },
@@ -175,7 +175,7 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
                 "start_time": "12:30",
                 "end_time": "13:30",
                 "activity_type": "meal",
-                "activity_name": "午餐",
+                "activity_name": "鍗堥",
                 "duration": 60,
                 "cost": 50,
             },
@@ -183,7 +183,7 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
                 "start_time": "14:10",
                 "end_time": "15:40",
                 "activity_type": "attraction",
-                "activity_name": f"{request.city}地标景点B{index + 1}",
+                "activity_name": f"{request.city}鍦版爣鏅偣B{index + 1}",
                 "duration": 90,
                 "cost": 80,
             },
@@ -191,7 +191,7 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
                 "start_time": "18:00",
                 "end_time": "19:00",
                 "activity_type": "meal",
-                "activity_name": "晚餐",
+                "activity_name": "dinner",
                 "duration": 60,
                 "cost": 80,
             },
@@ -200,23 +200,23 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
         # Attraction objects include core fields used by completeness scorer.
         attractions = [
             {
-                "name": f"{request.city}地标景点A{index + 1}",
-                "address": f"{request.city}市中心区域A{index + 1}",
+                "name": f"{request.city} representative attraction A{index + 1}",
+                "address": f"{request.city} sample address A{index + 1}",
                 "location": {"longitude": 116.40 + index * 0.01, "latitude": 39.90 + index * 0.01},
                 "visit_duration": 90,
-                "description": f"{request.city}代表性景点，适合拍照与参观。",
-                "category": "历史文化" if index % 2 == 0 else "城市漫游",
+                "description": f"Representative attraction in {request.city}, suitable for photos and visits.",
+                "category": "culture" if index % 2 == 0 else "city landmark",
                 "ticket_price": 60,
                 "visit_start_time": "10:40",
                 "visit_end_time": "12:10",
             },
             {
-                "name": f"{request.city}地标景点B{index + 1}",
-                "address": f"{request.city}热门街区B{index + 1}",
+                "name": f"{request.city} representative attraction B{index + 1}",
+                "address": f"{request.city} sample address B{index + 1}",
                 "location": {"longitude": 116.45 + index * 0.01, "latitude": 39.95 + index * 0.01},
                 "visit_duration": 90,
-                "description": f"{request.city}经典景点，周边餐饮丰富。",
-                "category": "美食",
+                "description": f"Classic attraction in {request.city}, useful for a balanced itinerary.",
+                "category": "food",
                 "ticket_price": 80,
                 "visit_start_time": "14:10",
                 "visit_end_time": "15:40",
@@ -227,24 +227,24 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
             {
                 "date": current_date,
                 "day_index": index,
-                "description": f"第{index + 1}天行程",
+                "description": f"Day {index + 1} itinerary",
                 "transportation": request.transportation,
                 "accommodation": request.accommodation,
                 "hotel": {
-                    "name": f"{request.city}酒店{index + 1}",
-                    "address": f"{request.city}中心酒店区",
+                    "name": f"{request.city} hotel {index + 1}",
+                    "address": f"{request.city} city center",
                     "location": {"longitude": 116.41, "latitude": 39.91},
-                    "price_range": "300-500元",
+                    "price_range": "300-500 CNY",
                     "rating": "4.5",
-                    "distance": "距核心景点2公里",
+                    "distance": "near city center",
                     "type": request.accommodation,
                     "estimated_cost": 400,
                 },
                 "attractions": attractions,
                 "meals": [
-                    {"type": "breakfast", "name": "早餐", "description": "本地早餐", "estimated_cost": 25},
-                    {"type": "lunch", "name": "午餐", "description": "本地午餐", "estimated_cost": 50},
-                    {"type": "dinner", "name": "晚餐", "description": "本地晚餐", "estimated_cost": 80},
+                    {"type": "breakfast", "name": "breakfast", "description": "local breakfast", "estimated_cost": 25},
+                    {"type": "lunch", "name": "lunch", "description": "local lunch", "estimated_cost": 50},
+                    {"type": "dinner", "name": "dinner", "description": "local dinner", "estimated_cost": 80},
                 ],
                 "timeline": timeline,
                 "total_cost": 695,
@@ -258,7 +258,7 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
         "end_date": request.end_date,
         "days": days,
         "weather_info": [],
-        "overall_suggestions": "行程已按节奏均衡安排，可根据天气微调。",
+        "overall_suggestions": "The itinerary is balanced by day and can be adjusted according to weather.",
         "budget": {
             "total_attractions": request.travel_days * 140,
             "total_hotels": request.travel_days * 400,
@@ -288,7 +288,7 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
                 "start_time": "10:30",
                 "end_time": "11:30",
                 "activity_type": "attraction",
-                "activity_name": "历史景点A",
+                "activity_name": "鍘嗗彶鏅偣A",
                 "duration": 60,
                 "cost": 80,
             },
@@ -296,7 +296,7 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
                 "start_time": "11:20",
                 "end_time": "12:40",
                 "activity_type": "attraction",
-                "activity_name": "历史景点B",
+                "activity_name": "鍘嗗彶鏅偣B",
                 "duration": 80,
                 "cost": 80,
             },
@@ -304,19 +304,19 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
                 "start_time": "12:45",
                 "end_time": "13:20",
                 "activity_type": "meal",
-                "activity_name": "午餐",
+                "activity_name": "鍗堥",
                 "duration": 35,
                 "cost": 40,
             },
         ]
         plan["days"][0]["attractions"].append(
             {
-                "name": "历史景点C",
-                "address": f"{request.city}临近区域C",
+                "name": "鍘嗗彶鏅偣C",
+                "address": f"{request.city}涓磋繎鍖哄煙C",
                 "location": {"longitude": 108.95, "latitude": 34.27},
                 "visit_duration": 60,
-                "description": "补充景点",
-                "category": "历史文化",
+                "description": "琛ュ厖鏅偣",
+                "category": "鍘嗗彶鏂囧寲",
                 "ticket_price": 70,
                 "visit_start_time": "12:20",
                 "visit_end_time": "13:20",
@@ -327,14 +327,14 @@ def build_mock_plan(case_id: str, request: TripRequest) -> dict[str, Any]:
         # Cold-start preference case: keep complete structure, generic categories.
         for day in plan["days"]:
             for attraction in day["attractions"]:
-                attraction["category"] = "综合景点"
+                attraction["category"] = "缁煎悎鏅偣"
 
     return plan
 
 
 def _generate_plan_with_agent(request: TripRequest) -> dict[str, Any]:
     """Generate plan using the real LangGraph planner in this repo."""
-    from app.agents.trip_planner_agent_langgraph import get_trip_planner_agent
+    from app.graph.trip_planner import get_trip_planner_agent
 
     planner = get_trip_planner_agent()
     trip_plan = planner.plan_trip(request)

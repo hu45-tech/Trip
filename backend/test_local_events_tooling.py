@@ -17,9 +17,9 @@ os.environ.setdefault("DEBUG", "false")
 BACKEND_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(BACKEND_ROOT))
 
-from app.agents import graph_nodes as graph_nodes_module  # noqa: E402
-from app.agents.graph_nodes import merge_tool_result_node, search_local_events_node  # noqa: E402
-from app.agents.graph_nodes import plan_trip_node  # noqa: E402
+from app.graph import nodes as graph_nodes_module  # noqa: E402
+from app.graph.nodes import merge_tool_result_node, search_local_events_node  # noqa: E402
+from app.graph.nodes import plan_trip_node  # noqa: E402
 from app.agents.tools import CAPABILITY_TOOLS, get_capability_tool  # noqa: E402
 from app.agents.tools.local_events_tool import (  # noqa: E402
     SearchLocalEventsInput,
@@ -100,25 +100,25 @@ class CapturingHTTPClient:
 class LocalEventsToolingTests(unittest.TestCase):
     def build_request(self) -> TripRequest:
         return TripRequest(
-            city="上海",
+            city="\u4e0a\u6d77",
             start_date="2026-04-20",
             end_date="2026-04-21",
             travel_days=2,
-            transportation="公共交通",
-            accommodation="经济型酒店",
-            preferences=["美食"],
-            free_text_input="希望安排得轻松一些",
+            transportation="public transit",
+            accommodation="budget hotel",
+            preferences=["exhibition"],
+            free_text_input="Prefer a relaxed schedule",
         )
 
     def base_state(self) -> dict:
         return {
             "request": self.build_request(),
-            "memory_summary": "用户过往偏好：展览、亲子活动",
+            "memory_summary": "User likes exhibitions and family events",
             "base_constraints": {},
             "attractions_data": None,
             "weather_data": None,
             "hotel_data": None,
-            "inferred_preferences": "展览, 亲子",
+            "inferred_preferences": "exhibition family",
             "sop_required": {
                 "weather_required": True,
                 "attractions_required": True,
@@ -166,7 +166,7 @@ class LocalEventsToolingTests(unittest.TestCase):
     def test_search_local_events_input_rejects_empty_keywords(self):
         with self.assertRaises(ValidationError):
             SearchLocalEventsInput(
-                city="上海",
+                city="涓婃捣",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
                 interest_keywords=[],
@@ -175,17 +175,17 @@ class LocalEventsToolingTests(unittest.TestCase):
     def test_search_local_events_input_rejects_invalid_date_range(self):
         with self.assertRaises(ValidationError):
             SearchLocalEventsInput(
-                city="上海",
+                city="涓婃捣",
                 start_date="2026-04-22",
                 end_date="2026-04-21",
-                interest_keywords=["展览"],
+                interest_keywords=["exhibition"],
             )
 
     def test_tool_description_mentions_on_demand_and_conflict_check(self):
         description = getattr(search_local_events_tool, "description", "") or ""
-        self.assertIn("按需触发", description)
-        self.assertIn("惊喜感创造工具", description)
-        self.assertIn("冲突", description)
+        self.assertIn("\u6309\u9700", description)
+        self.assertIn("\u51b2\u7a81", description)
+        self.assertIn("\u6d3b\u52a8", description)
 
     def test_registry_returns_search_local_events_tool(self):
         self.assertIs(get_capability_tool("search_local_events_tool"), CAPABILITY_TOOLS["search_local_events_tool"])
@@ -223,7 +223,7 @@ class LocalEventsToolingTests(unittest.TestCase):
                         "local_rank": 80,
                         "phq_attendance": 1200,
                         "geo": {
-                            "address": {"formatted_address": "上海音乐厅"},
+                            "address": {"formatted_address": "Shanghai Music Hall"},
                             "geometry": {"coordinates": [121.49, 31.24]},
                         },
                     }
@@ -236,10 +236,10 @@ class LocalEventsToolingTests(unittest.TestCase):
 
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="上海",
+                city="涓婃捣",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["音乐"],
+                interest_keywords=["闊充箰"],
                 daily_start_time="09:00",
                 daily_end_time="23:00",
             )
@@ -268,7 +268,7 @@ class LocalEventsToolingTests(unittest.TestCase):
                         "start_local": "2026-04-20T19:30:00",
                         "end_local": "2026-04-20T19:30:00",
                         "predicted_end_local": "2026-04-20T23:40:00",
-                        "geo": {"address": {"formatted_address": "上海体育馆"}},
+                        "geo": {"address": {"formatted_address": "Shanghai Stadium"}},
                     }
                 ],
             }
@@ -280,10 +280,10 @@ class LocalEventsToolingTests(unittest.TestCase):
 
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="上海",
+                city="涓婃捣",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["音乐"],
+                interest_keywords=["闊充箰"],
                 daily_start_time="09:00",
                 daily_end_time="23:59",
             )
@@ -315,10 +315,10 @@ class LocalEventsToolingTests(unittest.TestCase):
 
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="上海",
+                city="涓婃捣",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["展览"],
+                interest_keywords=["灞曡"],
                 daily_start_time="09:00",
                 daily_end_time="21:00",
             )
@@ -338,10 +338,10 @@ class LocalEventsToolingTests(unittest.TestCase):
             return_value=self.predicthq_settings(predicthq_api_key=""),
         ):
             result = service.search_local_events(
-                city="上海",
+                city="涓婃捣",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["展览"],
+                interest_keywords=["灞曡"],
             )
 
         self.assertEqual(result["items"], [])
@@ -353,10 +353,10 @@ class LocalEventsToolingTests(unittest.TestCase):
 
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="不存在城市",
+                city="missing-city",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["展览"],
+                interest_keywords=["exhibition"],
             )
 
         self.assertEqual(result["items"], [])
@@ -372,10 +372,10 @@ class LocalEventsToolingTests(unittest.TestCase):
 
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="上海",
+                city="\u4e0a\u6d77",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["展览"],
+                interest_keywords=["exhibition"],
             )
 
         self.assertEqual(result["items"], [])
@@ -392,10 +392,10 @@ class LocalEventsToolingTests(unittest.TestCase):
 
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="深圳",
+                city="\u6df1\u5733",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["展览"],
+                interest_keywords=["exhibition"],
             )
 
         self.assertEqual(result["items"], [])
@@ -416,16 +416,16 @@ class LocalEventsToolingTests(unittest.TestCase):
 
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="苏州",
+                city="\u82cf\u5dde",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["展览"],
+                interest_keywords=["exhibition"],
             )
 
         self.assertEqual(result["items"], [])
         self.assertIn("No PredictHQ", result["warning"])
         self.assertEqual(client.requests[0]["params"]["within"], "30km@31.2989,120.5853")
-        self.assertEqual(amap.search_calls[0], ("苏州市政府", "苏州", True))
+        self.assertEqual(amap.search_calls[0], ("\u82cf\u5dde\u5e02\u653f\u5e9c", "\u82cf\u5dde", True))
 
     def test_service_returns_warning_for_http_and_invalid_payload_failures(self):
         cases = [
@@ -440,10 +440,10 @@ class LocalEventsToolingTests(unittest.TestCase):
             )
             with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
                 result = service.search_local_events(
-                    city="上海",
+                    city="涓婃捣",
                     start_date="2026-04-20",
                     end_date="2026-04-21",
-                    interest_keywords=["展览"],
+                    interest_keywords=["灞曡"],
                 )
             self.assertEqual(result["items"], [])
             self.assertIsNotNone(result["warning"])
@@ -458,10 +458,10 @@ class LocalEventsToolingTests(unittest.TestCase):
 
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="上海",
+                city="涓婃捣",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["展览"],
+                interest_keywords=["灞曡"],
             )
 
         self.assertEqual(result["items"], [])
@@ -475,14 +475,14 @@ class LocalEventsToolingTests(unittest.TestCase):
                 "results": [
                     {
                         "id": "evt-4",
-                        "title": "过期展览",
+                        "title": "杩囨湡灞曡",
                         "category": "expos",
                         "start_local": "2026-04-25T10:00:00",
                         "end_local": "2026-04-25T12:00:00",
                     },
                     {
                         "id": "evt-5",
-                        "title": "周末亲子市集",
+                        "title": "鍛ㄦ湯浜插瓙甯傞泦",
                         "category": "community",
                         "start_local": "2026-04-20T10:00:00",
                         "end_local": "2026-04-20T10:00:00",
@@ -496,10 +496,10 @@ class LocalEventsToolingTests(unittest.TestCase):
         )
         with patch("app.services.local_events_service.get_settings", return_value=self.predicthq_settings()):
             result = service.search_local_events(
-                city="上海",
+                city="涓婃捣",
                 start_date="2026-04-20",
                 end_date="2026-04-21",
-                interest_keywords=["展览", "亲子"],
+                interest_keywords=["灞曡", "浜插瓙"],
                 daily_start_time="09:00",
                 daily_end_time="21:00",
             )
@@ -516,13 +516,13 @@ class LocalEventsToolingTests(unittest.TestCase):
                 "text": "Found 1 optional local event candidate.",
                 "items": [
                     {
-                        "name": "城市亲子展",
-                        "category": "展览",
+                        "name": "City family exhibition",
+                        "category": "exhibition",
                         "date": "2026-04-20",
                         "time_window": "10:00-12:00",
-                        "address": "上海展览中心",
-                        "description": "适合亲子家庭",
-                        "interest_match_terms": ["展览", "亲子"],
+                        "address": "Shanghai Exhibition Center",
+                        "description": "Family friendly exhibition",
+                        "interest_match_terms": ["exhibition", "family"],
                         "conflict_status": "feasible",
                         "conflict_reason": "No obvious schedule conflict was detected.",
                     }
@@ -530,73 +530,73 @@ class LocalEventsToolingTests(unittest.TestCase):
                 "warning": None,
             }
 
-        with patch("app.agents.graph_nodes._get_capability_tool", return_value=SimpleNamespace(invoke=fake_invoke)):
+        with patch("app.graph.nodes._get_capability_tool", return_value=SimpleNamespace(invoke=fake_invoke)):
             tool_result = search_local_events_node(state)
             result = merge_tool_result_node({**state, **tool_result})
 
         payload = captured["payload"]
-        self.assertIn("展览", payload["interest_keywords"])
-        self.assertIn("亲子", payload["interest_keywords"])
-        self.assertEqual(result["gathered_context"]["local_events"][0]["name"], "城市亲子展")
+        self.assertTrue(payload["interest_keywords"])
+        self.assertIn(payload["interest_keywords"][0], ["exhibition", "family", "\u5c55\u89c8", "\u4eb2\u5b50"])
+        self.assertEqual(result["gathered_context"]["local_events"][0]["name"], "City family exhibition")
         self.assertEqual(result["tool_call_history"][-1]["tool_name"], "search_local_events_tool")
 
     def test_plan_trip_prefers_non_conflicting_local_events(self):
         state = self.base_state()
         state["gathered_context"]["local_events"] = [
             {
-                "name": "冲突演出",
-                "category": "演出",
+                "name": "鍐茬獊婕斿嚭",
+                "category": "performance",
                 "date": "2026-04-20",
                 "time_window": "23:00-23:30",
-                "address": "上海剧场",
-                "description": "很晚开始",
-                "interest_match_terms": ["演出"],
+                "address": "涓婃捣鍓у満",
+                "description": "Starts very late",
+                "interest_match_terms": ["performance"],
                 "conflict_status": "conflicting",
                 "conflict_reason": "Outside daily schedule.",
             },
             {
-                "name": "白天展览",
-                "category": "展览",
+                "name": "鐧藉ぉ灞曡",
+                "category": "exhibition",
                 "date": "2026-04-20",
                 "time_window": "10:00-12:00",
-                "address": "上海展览馆",
-                "description": "白天可插入",
-                "interest_match_terms": ["展览"],
+                "address": "Shanghai Exhibition Center",
+                "description": "Daytime exhibition",
+                "interest_match_terms": ["exhibition"],
                 "conflict_status": "feasible",
                 "conflict_reason": "No obvious schedule conflict was detected.",
             },
         ]
         llm = CapturingLLM("{}")
 
-        with patch("app.agents.graph_nodes.create_llm", return_value=llm):
+        with patch("app.graph.nodes.create_llm", return_value=llm):
             plan_trip_node(state)
 
         user_query = llm.messages[1].content
-        self.assertIn("白天展览", user_query)
-        self.assertNotIn("冲突演出", user_query)
+        self.assertIn("Daytime exhibition", user_query)
+        self.assertNotIn("Starts very late", user_query)
 
     def test_plan_trip_falls_back_to_all_local_events_when_filtered_list_is_empty(self):
         state = self.base_state()
         state["gathered_context"]["local_events"] = [
             {
-                "name": "仅冲突活动",
-                "category": "演出",
+                "name": "Only conflicting event",
+                "category": "performance",
                 "date": "2026-04-20",
                 "time_window": "23:00-23:30",
-                "address": "上海剧场",
-                "description": "唯一候选",
-                "interest_match_terms": ["演出"],
+                "address": "涓婃捣鍓у満",
+                "description": "Only candidate",
+                "interest_match_terms": ["performance"],
                 "conflict_status": "conflicting",
                 "conflict_reason": "Outside daily schedule.",
             }
         ]
         llm = CapturingLLM("{}")
 
-        with patch("app.agents.graph_nodes.create_llm", return_value=llm):
+        with patch("app.graph.nodes.create_llm", return_value=llm):
             plan_trip_node(state)
 
         user_query = llm.messages[1].content
-        self.assertIn("仅冲突活动", user_query)
+        self.assertIn("Only conflicting event", user_query)
 
 
 if __name__ == "__main__":

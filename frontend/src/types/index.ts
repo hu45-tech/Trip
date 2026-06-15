@@ -132,6 +132,13 @@ export interface AgentDiagnostics {
   candidate_filter_notes?: string[]
   transit_filtered_candidates?: Array<Record<string, any>>
   local_events?: Record<string, any>
+  memory_curator?: Record<string, any>
+  travel_orchestrator?: Record<string, any>
+  info_scout?: Record<string, any>
+  route_strategy?: Record<string, any>
+  scheduler?: Record<string, any>
+  quality_report?: Record<string, any>
+  agent_trace?: Array<Record<string, any>>
   context_summary?: string
   ready_for_planning?: boolean
 }

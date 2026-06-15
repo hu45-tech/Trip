@@ -10,7 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from ...agents.trip_planner_agent import get_trip_planner_agent
+from ...graph.trip_planner import get_trip_planner_agent
 from ...config import get_settings
 from ...db.session import SessionLocal, get_db
 from ...models.schemas import (
@@ -29,7 +29,7 @@ from ...repositories.trip_repository import (
 )
 from ...services.scheduler_service import ScheduleConfig, schedule_day_plan
 from ...services.memory_service import (
-    build_inferred_preferences,
+    collect_memory_candidates,
     extract_memories_from_plan_preview,
     extract_memories_from_edit,
     extract_memories_from_request,
@@ -202,7 +202,7 @@ async def plan_trip(
         print(f"   天数: {request.travel_days}", flush=True)
         print(f"{'='*60}\n", flush=True)
 
-        inferred_preferences, retrieved_memories = build_inferred_preferences(db, request=request, limit=5)
+        memory_candidates, retrieved_memories = collect_memory_candidates(db, request=request, limit=5)
         
         if settings.rag_debug:
             _rag_debug_log(f"retrieved_memories_count={len(retrieved_memories)}")
@@ -216,16 +216,14 @@ async def plan_trip(
                 _rag_debug_log(
                     f"retrieved[{index}] type={memory.memory_type} signal={signal or '-'} content={content}"
                 )
-            _rag_debug_log(
-                "inferred_preferences="
-                + (inferred_preferences.replace("\n", " | ") if inferred_preferences else "<empty>")
-            )
+            _rag_debug_log(f"memory_candidates_count={len(memory_candidates)}")
 
         agent = get_trip_planner_agent()
         trip_plan, agent_diagnostics = await asyncio.to_thread(
             agent.plan_trip_with_diagnostics,
             request,
-            inferred_preferences,
+            None,
+            memory_candidates,
         )
         plan_payload = trip_plan.model_dump()
         plan_payload["agent_diagnostics"] = agent_diagnostics
@@ -301,7 +299,7 @@ async def plan_trip_stream(
                 "progress",
                 {"step": "retrieving_memory", "percent": 15, "message": "正在检索历史偏好"},
             )
-            inferred_preferences, retrieved_memories = build_inferred_preferences(db, request=request, limit=5)
+            memory_candidates, retrieved_memories = collect_memory_candidates(db, request=request, limit=5)
             if settings.rag_debug:
                 _rag_debug_log(f"retrieved_memories_count={len(retrieved_memories)}")
                 for index, memory in enumerate(retrieved_memories, start=1):
@@ -314,10 +312,7 @@ async def plan_trip_stream(
                     _rag_debug_log(
                         f"retrieved[{index}] type={memory.memory_type} signal={signal or '-'} content={content}"
                     )
-                _rag_debug_log(
-                    "inferred_preferences="
-                    + (inferred_preferences.replace("\n", " | ") if inferred_preferences else "<empty>")
-                )
+                _rag_debug_log(f"memory_candidates_count={len(memory_candidates)}")
 
             yield _sse(
                 "progress",
@@ -327,7 +322,8 @@ async def plan_trip_stream(
             trip_plan, agent_diagnostics = await asyncio.to_thread(
                 agent.plan_trip_with_diagnostics,
                 request,
-                inferred_preferences,
+                None,
+                memory_candidates,
             )
             plan_payload = trip_plan.model_dump()
             plan_payload["agent_diagnostics"] = agent_diagnostics

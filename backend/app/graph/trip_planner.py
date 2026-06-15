@@ -5,35 +5,27 @@ from collections.abc import Callable
 from time import perf_counter
 from typing import Dict, Any
 from langgraph.graph import StateGraph, END
-from .graph_state import TripPlannerState
-from .graph_nodes import (
+from .state import TripPlannerState
+from .nodes import (
     init_info_gathering_node,
-    sop_bootstrap_node,
-    info_gathering_agent_node,
-    search_attractions_node,
-    query_weather_node,
-    search_hotels_node,
-    search_local_events_node,
-    estimate_transit_time_node,
-    merge_tool_result_node,
     router_warning_node,
-    forced_exit_with_best_effort_node,
-    route_experience_preplan_node,
-    route_experience_postschedule_node,
-    plan_trip_node,
-    parse_plan_node,
-    schedule_plan_node,
-    verify_plan_node,
-    fix_plan_node,
     error_handler_node,
     build_agent_diagnostics,
     normalize_trip_plan_payload,
-    info_gathering_router,
-    should_retry_parse,
-    should_fix_or_end
 )
+from ..agents.memory_curator import memory_curator_node
+from ..agents.travel_orchestrator import travel_orchestrator_node, travel_orchestrator_router
+from ..agents.info_scout import (
+    info_scout_agent_node,
+    info_scout_tool_worker_node,
+    info_scout_collect_node,
+    info_scout_dispatch_router,
+    info_scout_collect_router,
+)
+from ..agents.route_strategist import route_strategist_agent_node
+from ..agents.hybrid_scheduler import hybrid_scheduler_agent_node
+from ..agents.quality_critic import quality_critic_agent_node, quality_critic_router
 from ..models.schemas import TripRequest, TripPlan
-from ..config import get_settings
 
 
 def _timed_node(node_name: str, node_func: Callable[[TripPlannerState], Dict[str, Any]]):
@@ -73,91 +65,69 @@ class LangGraphTripPlanner:
 
         # 添加节点
         workflow.add_node("init_info_gathering", _timed_node("init_info_gathering", init_info_gathering_node))
-        workflow.add_node("sop_bootstrap", _timed_node("sop_bootstrap", sop_bootstrap_node))
-        workflow.add_node("info_gathering_agent", _timed_node("info_gathering_agent", info_gathering_agent_node))
-        workflow.add_node("search_attractions_tool", _timed_node("search_attractions_tool", search_attractions_node))
-        workflow.add_node("query_weather_tool", _timed_node("query_weather_tool", query_weather_node))
-        workflow.add_node("search_hotels_tool", _timed_node("search_hotels_tool", search_hotels_node))
-        workflow.add_node("search_local_events_tool", _timed_node("search_local_events_tool", search_local_events_node))
-        workflow.add_node("estimate_transit_time_tool", _timed_node("estimate_transit_time_tool", estimate_transit_time_node))
-        workflow.add_node("merge_tool_result", _timed_node("merge_tool_result", merge_tool_result_node))
+        workflow.add_node("memory_curator", _timed_node("memory_curator", memory_curator_node))
+        workflow.add_node("travel_orchestrator", _timed_node("travel_orchestrator", travel_orchestrator_node))
+        workflow.add_node("info_scout_agent", _timed_node("info_scout_agent", info_scout_agent_node))
+        workflow.add_node("info_scout_tool_worker", _timed_node("info_scout_tool_worker", info_scout_tool_worker_node))
+        workflow.add_node("info_scout_collect", _timed_node("info_scout_collect", info_scout_collect_node))
+        workflow.add_node("route_strategist_agent", _timed_node("route_strategist_agent", route_strategist_agent_node))
+        workflow.add_node("hybrid_scheduler_agent", _timed_node("hybrid_scheduler_agent", hybrid_scheduler_agent_node))
+        workflow.add_node("quality_critic_agent", _timed_node("quality_critic_agent", quality_critic_agent_node))
         workflow.add_node("router_warning", _timed_node("router_warning", router_warning_node))
-        workflow.add_node(
-            "forced_exit_with_best_effort",
-            _timed_node("forced_exit_with_best_effort", forced_exit_with_best_effort_node),
-        )
-        workflow.add_node("route_experience_preplan", _timed_node("route_experience_preplan", route_experience_preplan_node))
-        workflow.add_node(
-            "route_experience_postschedule",
-            _timed_node("route_experience_postschedule", route_experience_postschedule_node),
-        )
-        workflow.add_node("plan_trip", _timed_node("plan_trip", plan_trip_node))
-        workflow.add_node("parse_plan", _timed_node("parse_plan", parse_plan_node))
-        workflow.add_node("schedule_plan", _timed_node("schedule_plan", schedule_plan_node))
-        workflow.add_node("verify_plan", _timed_node("verify_plan", verify_plan_node))
-        workflow.add_node("fix_plan", _timed_node("fix_plan", fix_plan_node))
         workflow.add_node("error_handler", _timed_node("error_handler", error_handler_node))
 
         # 设置入口点
         workflow.set_entry_point("init_info_gathering")
 
         # 信息搜集子图
-        workflow.add_edge("init_info_gathering", "sop_bootstrap")
-        workflow.add_edge("sop_bootstrap", "info_gathering_agent")
+        workflow.add_edge("init_info_gathering", "memory_curator")
+        workflow.add_edge("memory_curator", "travel_orchestrator")
         workflow.add_conditional_edges(
-            "info_gathering_agent",
-            info_gathering_router,
+            "travel_orchestrator",
+            travel_orchestrator_router,
             {
-                "search_attractions_tool": "search_attractions_tool",
-                "query_weather_tool": "query_weather_tool",
-                "search_hotels_tool": "search_hotels_tool",
-                "search_local_events_tool": "search_local_events_tool",
-                "estimate_transit_time_tool": "estimate_transit_time_tool",
+                "info_scout_agent": "info_scout_agent",
+                "route_strategist_agent": "route_strategist_agent",
+                "hybrid_scheduler_agent": "hybrid_scheduler_agent",
+                "quality_critic_agent": "quality_critic_agent",
                 "router_warning": "router_warning",
-                "forced_exit_with_best_effort": "forced_exit_with_best_effort",
-                "route_experience_preplan": "route_experience_preplan",
-                "info_gathering_agent": "info_gathering_agent",
+                "END": END,
+            },
+        )
+        workflow.add_conditional_edges(
+            "info_scout_agent",
+            info_scout_dispatch_router,
+            {
+                "info_scout_collect": "info_scout_collect",
             }
         )
-        workflow.add_edge("search_attractions_tool", "merge_tool_result")
-        workflow.add_edge("query_weather_tool", "merge_tool_result")
-        workflow.add_edge("search_hotels_tool", "merge_tool_result")
-        workflow.add_edge("search_local_events_tool", "merge_tool_result")
-        workflow.add_edge("estimate_transit_time_tool", "merge_tool_result")
-        workflow.add_edge("merge_tool_result", "info_gathering_agent")
-        workflow.add_edge("router_warning", "info_gathering_agent")
-        workflow.add_edge("forced_exit_with_best_effort", "route_experience_preplan")
-        workflow.add_edge("route_experience_preplan", "plan_trip")
+        workflow.add_edge("info_scout_tool_worker", "info_scout_collect")
+        workflow.add_conditional_edges(
+            "info_scout_collect",
+            info_scout_collect_router,
+            {
+                "info_scout_agent": "info_scout_agent",
+                "travel_orchestrator": "travel_orchestrator",
+            }
+        )
+        workflow.add_edge("route_strategist_agent", "travel_orchestrator")
+        workflow.add_edge("hybrid_scheduler_agent", "quality_critic_agent")
+        workflow.add_conditional_edges(
+            "quality_critic_agent",
+            quality_critic_router,
+            {
+                "hybrid_scheduler_agent": "hybrid_scheduler_agent",
+                "END": END,
+            },
+        )
+        workflow.add_edge("router_warning", "info_scout_agent")
 
         # 验证回环阶段
-        workflow.add_edge("plan_trip", "parse_plan")
 
         # 条件边：解析成功进入验证，失败则重试或进入错误处理
-        workflow.add_conditional_edges(
-            "parse_plan",
-            should_retry_parse,
-            {
-                "schedule_plan": "schedule_plan",
-                "parse_plan": "parse_plan",
-                "error_handler": "error_handler"
-            }
-        )
-
-        workflow.add_edge("schedule_plan", "route_experience_postschedule")
-        workflow.add_edge("route_experience_postschedule", "verify_plan")
 
         # 条件边：验证失败则修复，通过则结束
-        workflow.add_conditional_edges(
-            "verify_plan",
-            should_fix_or_end,
-            {
-                "fix_plan": "fix_plan",
-                "END": END
-            }
-        )
-
         # 修复后直接重新排程和复验，避免整份计划重新解析回环
-        workflow.add_edge("fix_plan", "schedule_plan")
 
         # 错误处理直接结束
         workflow.add_edge("error_handler", END)
@@ -166,17 +136,23 @@ class LangGraphTripPlanner:
         self.app = workflow.compile()
 
         print("[LANGGRAPH] 旅行规划系统初始化成功")
-        print("   流程: 数据收集 -> 规划 -> 解析 -> 校验 -> [修复回环] -> 结束")
+        print("   流程: Memory Curator -> Travel Orchestrator -> Info Scout/Route Strategist -> Plan Generator -> Scheduler -> Quality Critic")
 
-    def plan_trip(self, request: TripRequest, inferred_preferences: str | None = None) -> TripPlan:
+    def plan_trip(
+        self,
+        request: TripRequest,
+        inferred_preferences: str | None = None,
+        memory_candidates: list[dict[str, Any]] | None = None,
+    ) -> TripPlan:
         """使用 LangGraph 生成旅行计划。"""
-        trip_plan, _diagnostics = self.plan_trip_with_diagnostics(request, inferred_preferences)
+        trip_plan, _diagnostics = self.plan_trip_with_diagnostics(request, inferred_preferences, memory_candidates)
         return trip_plan
 
     def plan_trip_with_diagnostics(
         self,
         request: TripRequest,
         inferred_preferences: str | None = None,
+        memory_candidates: list[dict[str, Any]] | None = None,
     ) -> tuple[TripPlan, dict[str, Any]]:
         """
         使用 LangGraph 生成旅行计划，并返回 Agent 诊断快照。
@@ -205,6 +181,20 @@ class LangGraphTripPlanner:
                 "weather_data": None,
                 "hotel_data": None,
                 "inferred_preferences": inferred_preferences,
+                "memory_candidates": list(memory_candidates or []),
+                "memory_context": {},
+                "travel_orchestration": {},
+                "info_scout_plan": {},
+                "info_scout_plan_id": 0,
+                "info_scout_stage_index": 0,
+                "info_scout_worker_call": None,
+                "info_scout_worker_results": [],
+                "info_scout_processed_call_ids": [],
+                "route_strategy": {},
+                "scheduled_plan": None,
+                "quality_report": {},
+                "actor_runs": [],
+                "quality_attempts": 0,
                 "sop_required": {
                     "weather_required": True,
                     "attractions_required": True,
@@ -229,6 +219,8 @@ class LangGraphTripPlanner:
                 "route_decision_points": [],
                 "route_experience_cards": [],
                 "decision_ledger": [],
+                "decision_log": [],
+                "warnings": [],
                 "working_context": {},
                 "context_summary": "",
                 "last_tool_result": None,
