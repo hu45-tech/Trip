@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from ...graph.state import TripPlannerState
-from ...graph.actor_runtime import _new_actor_run
+from ...graph.actor_runtime import _new_actor_run, timed_actor_node
 from ...graph.contracts import ItinerarySkeleton
 from ...graph.nodes import (
     _attach_actor_run,
@@ -12,8 +12,10 @@ from ...graph.nodes import (
     schedule_plan_node,
 )
 from ..route_strategist.actor import _fallback_itinerary_skeleton, _skeleton_to_trip_plan_draft
+from .rhythm import apply_rhythm_aware_schedule
 
 
+@timed_actor_node("Hybrid Scheduler")
 def hybrid_scheduler_agent_node(state: TripPlannerState) -> Dict[str, Any]:
     print("[GRAPH] running Hybrid Scheduler Agent...")
     scheduler_state = dict(state)
@@ -29,6 +31,13 @@ def hybrid_scheduler_agent_node(state: TripPlannerState) -> Dict[str, Any]:
             scheduler_state["final_plan"] = _skeleton_to_trip_plan_draft(skeleton, scheduler_state)
 
     schedule_result = schedule_plan_node(scheduler_state)
+    rhythm_assessments: list[dict[str, Any]] = []
+    rhythm_notes: list[str] = []
+    if isinstance(schedule_result.get("final_plan"), dict):
+        rhythm_plan, rhythm_assessments, rhythm_notes = apply_rhythm_aware_schedule(schedule_result["final_plan"], scheduler_state)
+        schedule_result["final_plan"] = rhythm_plan
+        if rhythm_notes:
+            schedule_result["schedule_notes"] = [*list(schedule_result.get("schedule_notes") or []), *rhythm_notes]
     post_state = {**scheduler_state, **schedule_result}
     post_result = route_experience_postschedule_node(post_state)
     final_plan = post_result.get("final_plan") or schedule_result.get("final_plan")
@@ -39,6 +48,7 @@ def hybrid_scheduler_agent_node(state: TripPlannerState) -> Dict[str, Any]:
         "scheduled_plan": final_plan if isinstance(final_plan, dict) else None,
         "schedule_applied": bool(schedule_result.get("schedule_applied")),
         "schedule_notes": list(schedule_result.get("schedule_notes") or []),
+        "rhythm_assessments": rhythm_assessments,
         "current_step": "hybrid_scheduled",
     }
     final_days = final_plan.get("days") if isinstance(final_plan, dict) else []
@@ -52,6 +62,7 @@ def hybrid_scheduler_agent_node(state: TripPlannerState) -> Dict[str, Any]:
             "action": "schedule_timeline",
             "schedule_applied": result["schedule_applied"],
             "schedule_notes": list(result["schedule_notes"]),
+            "rhythm_assessments": rhythm_assessments,
             "route_experience_cards": len(result.get("route_experience_cards") or []),
         },
         current_step="hybrid_scheduled",
@@ -65,6 +76,7 @@ def hybrid_scheduler_agent_node(state: TripPlannerState) -> Dict[str, Any]:
             "agent_name": "Hybrid Scheduler",
             "schedule_applied": result["schedule_applied"],
             "schedule_notes": len(result["schedule_notes"]),
+            "rhythm_extensions": sum(1 for item in rhythm_assessments if item.get("extended")),
             "route_experience_cards": len(result.get("route_experience_cards") or []),
         },
     )

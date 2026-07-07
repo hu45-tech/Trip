@@ -32,6 +32,7 @@ class TripRequest(BaseModel):
     start_date: str = Field(..., description="开始日期 YYYY-MM-DD", example="2025-06-01")
     end_date: str = Field(..., description="结束日期 YYYY-MM-DD", example="2025-06-03")
     travel_days: int = Field(..., description="旅行天数", ge=1, le=30, example=3)
+    party_size: int = Field(default=1, description="出行总人数", ge=1, le=20, example=3)
     transportation: str = Field(..., description="交通方式偏好", example="公共交通")
     accommodation: str = Field(..., description="住宿偏好", example="经济型酒店")
     preferences: List[str] = Field(default_factory=list, description="旅行偏好标签", example=["历史文化", "美食"])
@@ -51,7 +52,7 @@ class TripRequest(BaseModel):
     min_rest_time: Optional[int] = Field(default=15, description="景点间最小休息时间（分钟）", example=15)
 
     avoid_rush_hour: Optional[bool] = Field(default=False, description="是否避开高峰期", example=False)
-    max_attractions_per_day: Optional[int] = Field(default=4, description="每天最多景点数", example=4)
+    max_attractions_per_day: Optional[int] = Field(default=4, ge=1, le=10, description="每天最多景点数", example=4)
     approved_plan_draft: Optional[PlanDraft] = Field(default=None, description="用户确认后的规划草案")
     user_plan_feedback: Optional[str] = Field(default=None, description="用户确认前最后一次修改意见")
     accepted_plan_feedbacks: List[str] = Field(default_factory=list, description="用户确认前提交过的修改意见")
@@ -125,7 +126,11 @@ class Meal(BaseModel):
     address: Optional[str] = Field(default=None, description="餐厅地址")
     location: Optional[Location] = Field(default=None, description="餐厅位置")
     description: Optional[str] = Field(default=None, description="餐食描述")
-    estimated_cost: int = Field(default=0, description="预估花费")
+    estimated_cost: int = Field(default=0, description="整组预估花费")
+    per_person_cost: Optional[int] = Field(default=None, description="人均预估花费")
+    party_size: int = Field(default=1, description="费用对应人数", ge=1)
+    source_fact_ids: List[str] = Field(default_factory=list, description="餐厅证据 ID")
+    evidence_status: str = Field(default="estimate_only", description="餐厅证据状态")
 
 
 class Hotel(BaseModel):
@@ -136,7 +141,9 @@ class Hotel(BaseModel):
     rating: str = Field(default="", description="评分")
     distance: str = Field(default="", description="距离景点情况")
     type: str = Field(default="", description="酒店类型")
-    estimated_cost: int = Field(default=0, description="预估住宿费用")
+    estimated_cost: int = Field(default=0, description="整组每晚预估住宿费用")
+    room_count: int = Field(default=1, description="预估房间数", ge=1)
+    pricing_basis: str = Field(default="", description="住宿估价依据")
 
 
 class TimelineItem(BaseModel):
@@ -213,6 +220,7 @@ class TripPlan(BaseModel):
     city: str = Field(..., description="目的地城市")
     start_date: str = Field(..., description="开始日期")
     end_date: str = Field(..., description="结束日期")
+    party_size: int = Field(default=1, description="出行总人数", ge=1)
     days: List[DayPlan] = Field(..., description="每日行程")
     weather_info: List[WeatherInfo] = Field(default_factory=list, description="天气信息")
     overall_suggestions: str = Field(..., description="整体建议")

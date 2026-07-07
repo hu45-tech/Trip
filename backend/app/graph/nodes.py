@@ -31,8 +31,9 @@ from .actor_runtime import (
     _new_actor_run,
     _new_decision_ledger_entry,
 )
+from .travel_intent import build_travel_intent_profile
 from ..agents.tools import get_capability_tool
-from ..config import get_settings
+from ..config import build_langchain_run_config, get_observability_status, get_settings
 from ..db.session import SessionLocal
 from ..services.route_experience_service import (
     build_postschedule_route_decision_points,
@@ -70,12 +71,15 @@ def create_llm():
     from langchain_openai import ChatOpenAI
 
     settings = get_settings()
+    run_config = build_langchain_run_config("Trip Planner LLM", model=settings.llm_model)
     return ChatOpenAI(
         model=settings.llm_model,
         api_key=settings.llm_api_key,
         base_url=settings.llm_base_url,
-        temperature=0.7
-    )
+        temperature=0.7,
+        tags=run_config["tags"],
+        metadata=run_config["metadata"],
+    ).with_config(run_config)
 
 
 def _get_capability_tool(tool_name: str):
@@ -238,6 +242,7 @@ def _default_sop_required(request: Any) -> dict[str, bool]:
         "weather_required": True,
         "attractions_required": True,
         "hotels_required": hotels_required,
+        "restaurants_required": True,
         "transit_required": _request_wants_transit_evidence(request),
         "local_events_optional": local_events_optional,
     }
@@ -248,6 +253,7 @@ def _default_sop_completed() -> dict[str, bool]:
         "weather_done": False,
         "attractions_done": False,
         "hotels_done": False,
+        "restaurants_done": False,
         "transit_done": False,
     }
 
@@ -257,6 +263,7 @@ def _default_gathered_context() -> dict[str, Any]:
         "attractions": [],
         "weather": None,
         "hotels": [],
+        "restaurants": [],
         "local_events": [],
         "transit_evidence": [],
     }
@@ -268,6 +275,7 @@ def _default_checklist_update(state: TripPlannerState) -> dict[str, bool]:
         "weather_done": bool(completed.get("weather_done")),
         "attractions_done": bool(completed.get("attractions_done")),
         "hotels_done": bool(completed.get("hotels_done")),
+        "restaurants_done": bool(completed.get("restaurants_done")),
         "transit_done": bool(completed.get("transit_done")),
     }
 
@@ -278,6 +286,7 @@ def _copy_gathered_context(state: TripPlannerState) -> dict[str, Any]:
         "attractions": list(current.get("attractions") or []),
         "weather": current.get("weather"),
         "hotels": list(current.get("hotels") or []),
+        "restaurants": list(current.get("restaurants") or []),
         "local_events": list(current.get("local_events") or []),
         "transit_evidence": list(current.get("transit_evidence") or []),
     }
@@ -573,6 +582,7 @@ def all_required_sop_completed(state: TripPlannerState) -> bool:
         ("weather_required", "weather_done"),
         ("attractions_required", "attractions_done"),
         ("hotels_required", "hotels_done"),
+        ("restaurants_required", "restaurants_done"),
         ("transit_required", "transit_done"),
     ):
         if required.get(required_key) and not completed.get(completed_key):
@@ -590,6 +600,8 @@ def _missing_required_steps(state: TripPlannerState) -> list[str]:
         messages.append("天气信息尚未完成")
     if required.get("hotels_required") and not completed.get("hotels_done"):
         messages.append("酒店候选信息尚未完成")
+    if required.get("restaurants_required") and not completed.get("restaurants_done"):
+        messages.append("餐厅候选信息尚未完成")
     if required.get("transit_required") and not completed.get("transit_done"):
         messages.append("交通信息尚未完成")
     return messages
@@ -639,6 +651,7 @@ def _request_to_working_trip(request: Any) -> dict[str, Any]:
         "start_date",
         "end_date",
         "travel_days",
+        "party_size",
         "transportation",
         "accommodation",
         "preferences",
@@ -663,6 +676,7 @@ def _request_to_working_trip(request: Any) -> dict[str, Any]:
 def _request_constraints(request: Any) -> dict[str, Any]:
     fields = (
         "max_budget",
+        "party_size",
         "budget_per_day",
         "daily_start_time",
         "daily_end_time",
@@ -717,6 +731,16 @@ def _copy_memory_context(state: TripPlannerState) -> dict[str, Any]:
     return dict(memory_context or {})
 
 
+def _copy_travel_intent(state: TripPlannerState) -> dict[str, Any]:
+    request = state.get("request")
+    if request is None:
+        intent = state.get("travel_intent")
+        if not isinstance(intent, dict):
+            intent = (state.get("working_context") or {}).get("travel_intent")
+        return dict(intent or {})
+    return build_travel_intent_profile(request, _copy_memory_context(state))
+
+
 def _copy_travel_orchestration(state: TripPlannerState) -> dict[str, Any]:
     orchestration = state.get("travel_orchestration")
     if not isinstance(orchestration, dict):
@@ -751,6 +775,7 @@ def _copy_scheduler_context(state: TripPlannerState) -> dict[str, Any]:
         "scheduled_plan": state.get("scheduled_plan") if isinstance(state.get("scheduled_plan"), dict) else None,
         "schedule_applied": bool(state.get("schedule_applied", False)),
         "schedule_notes": list(state.get("schedule_notes") or []),
+        "rhythm_assessments": list(state.get("rhythm_assessments") or []),
         "days_to_reschedule": list(state.get("days_to_reschedule") or []),
     }
 
@@ -798,7 +823,7 @@ def _merge_route_decision_points(existing: list[dict[str, Any]], new_points: lis
 def _evidence_fact_id(tool_name: str, item: dict[str, Any], index: int, tool_input: dict[str, Any]) -> str:
     if tool_name == "query_weather_tool":
         natural_key = f"{tool_input.get('city', '')}:{item.get('date', index)}"
-    elif tool_name in {"search_attractions_tool", "search_hotels_tool", "search_local_events_tool"}:
+    elif tool_name in {"search_attractions_tool", "search_hotels_tool", "search_restaurants_tool", "search_local_events_tool"}:
         natural_key = ":".join(
             str(part)
             for part in (
@@ -842,6 +867,11 @@ def _build_evidence_fact_claim(tool_name: str, item: dict[str, Any]) -> str:
         return f"Attraction candidate {item.get('name', 'unknown')} at {item.get('address', '')}."
     if tool_name == "search_hotels_tool":
         return f"Hotel candidate {item.get('name', 'unknown')} at {item.get('address', '')}."
+    if tool_name == "search_restaurants_tool":
+        return (
+            f"Restaurant candidate {item.get('name', 'unknown')} at {item.get('address', '')}; "
+            f"estimated party cost {item.get('estimated_cost', 0)} CNY."
+        )
     if tool_name == "search_local_events_tool":
         return (
             f"Optional local event {item.get('name', 'unknown')} on "
@@ -860,7 +890,7 @@ def _build_evidence_fact_scope(tool_name: str, item: dict[str, Any], tool_input:
     city = tool_input.get("city")
     if tool_name == "query_weather_tool":
         return {"city": city, "date": item.get("date"), "date_range": tool_input.get("date_range")}
-    if tool_name in {"search_attractions_tool", "search_hotels_tool"}:
+    if tool_name in {"search_attractions_tool", "search_hotels_tool", "search_restaurants_tool"}:
         return {"city": city, "location": item.get("location"), "poi_id": item.get("poi_id") or item.get("id")}
     if tool_name == "search_local_events_tool":
         return {
@@ -886,6 +916,7 @@ def _tool_result_to_evidence_facts(tool_result: dict[str, Any]) -> list[dict[str
         "search_attractions_tool": ("attraction_candidate", ["candidate_pool", "itinerary_generation"]),
         "query_weather_tool": ("weather_forecast", ["outdoor_feasibility", "daily_schedule"]),
         "search_hotels_tool": ("hotel_candidate", ["accommodation_selection", "budget_estimation"]),
+        "search_restaurants_tool": ("restaurant_candidate", ["meal_selection", "budget_estimation"]),
         "search_local_events_tool": ("local_event_candidate", ["optional_enrichment", "time_window_check"]),
         "estimate_transit_time_tool": ("transit_time", ["route_feasibility", "candidate_filtering"]),
     }
@@ -1003,6 +1034,7 @@ def _build_working_context(
         "trip": _request_to_working_trip(request) if request else {},
         "constraints": constraints,
         "memory_context": _copy_memory_context(state),
+        "travel_intent": _copy_travel_intent(state),
         "travel_orchestration": _copy_travel_orchestration(state),
         "info_scout": _copy_info_scout_context(state),
         "route_strategy": _copy_route_strategy(state),
@@ -1131,6 +1163,7 @@ def _compact_working_context_for_planner(working_context: dict[str, Any]) -> dic
         "trip": dict(working_context.get("trip") or {}),
         "constraints": dict(working_context.get("constraints") or {}),
         "memory_context": dict(working_context.get("memory_context") or {}),
+        "travel_intent": dict(working_context.get("travel_intent") or {}),
         "travel_orchestration": dict(working_context.get("travel_orchestration") or {}),
         "info_scout": dict(working_context.get("info_scout") or {}),
         "route_strategy": dict(working_context.get("route_strategy") or {}),
@@ -1158,6 +1191,7 @@ def _compact_working_context_for_planner(working_context: dict[str, Any]) -> dic
             "attractions": len(gathered_context.get("attractions") or []),
             "weather": weather_count,
             "hotels": len(gathered_context.get("hotels") or []),
+            "restaurants": len(gathered_context.get("restaurants") or []),
             "local_events": len(gathered_context.get("local_events") or []),
             "transit_evidence": len(gathered_context.get("transit_evidence") or []),
         },
@@ -1414,6 +1448,7 @@ def build_agent_diagnostics(state: TripPlannerState) -> dict[str, Any]:
         "quality_report": quality_report,
         "actor_runs": actor_runs,
         "agent_trace": _build_agent_trace(state, memory_context, travel_orchestration),
+        "observability": get_observability_status(),
         "context_summary": state.get("context_summary") or "",
         "ready_for_planning": bool(state.get("ready_for_planning", False)),
         "working_context": working_context,
@@ -1428,6 +1463,7 @@ def _build_context_summary(state: TripPlannerState) -> str:
         f"attractions {len(context.get('attractions') or [])}",
         f"weather {weather_count}",
         f"hotels {len(context.get('hotels') or [])}",
+        f"restaurants {len(context.get('restaurants') or [])}",
         f"local events {len(context.get('local_events') or [])}",
         f"transit evidence {len(context.get('transit_evidence') or [])}",
     ]
@@ -1447,7 +1483,17 @@ def _tool_input_for_step(tool_name: str, state: TripPlannerState) -> dict[str, A
     if tool_name == "query_weather_tool":
         return {"city": request.city, "date_range": [request.start_date, request.end_date]}
     if tool_name == "search_hotels_tool":
-        return {"city": request.city, "accommodation": request.accommodation}
+        return {
+            "city": request.city,
+            "accommodation": request.accommodation,
+            "intent_profile": _copy_travel_intent(state),
+        }
+    if tool_name == "search_restaurants_tool":
+        return {
+            "city": request.city,
+            "party_size": max(1, int(getattr(request, "party_size", 1) or 1)),
+            "intent_profile": _copy_travel_intent(state),
+        }
     if tool_name == "search_local_events_tool":
         return {
             "city": request.city,
@@ -1618,6 +1664,7 @@ def _rule_based_info_gathering_decision(state: TripPlannerState) -> Dict[str, An
         ("attractions_required", "attractions_done", "search_attractions_tool", "Need baseline attractions before planning."),
         ("weather_required", "weather_done", "query_weather_tool", "Need weather to validate outdoor feasibility."),
         ("hotels_required", "hotels_done", "search_hotels_tool", "User needs hotel options before planning."),
+        ("restaurants_required", "restaurants_done", "search_restaurants_tool", "Need real restaurant options before planning meals."),
         ("transit_required", "transit_done", "estimate_transit_time_tool", "Need transit evidence before submitting context."),
     ]
     for required_key, completed_key, tool_name, tool_reason in required_steps:
@@ -1698,6 +1745,7 @@ Available tools:
 - search_attractions_tool: collect baseline attraction candidates from real AMap POI data. It cannot be replaced by local events.
 - query_weather_tool: collect real weather context from AMap. Never invent or estimate weather.
 - search_hotels_tool: collect real hotel candidates from AMap POI data when accommodation is required.
+- search_restaurants_tool: collect real restaurant candidates from AMap POI data for grounded meal choices.
 - estimate_transit_time_tool: collect transit evidence when transit is required.
 - search_local_events_tool: optional surprise candidates only.
 Base SOP tools (attractions, weather, and required hotels) are normally executed by SOP bootstrap before you are called. Only call them again when their required completion flag is still false and鐞涖儲鐓?is needed.
@@ -1979,6 +2027,9 @@ def _merge_tool_result_into_state(
         if (state.get("sop_required") or {}).get("hotels_required"):
             sop_completed["hotels_done"] = bool(items)
         legacy_updates["hotel_data"] = json.dumps(items, ensure_ascii=False)
+    elif tool_name == "search_restaurants_tool":
+        gathered_context["restaurants"] = items
+        sop_completed["restaurants_done"] = bool(items)
     elif tool_name == "search_local_events_tool":
         gathered_context["local_events"] = items
     elif tool_name == "estimate_transit_time_tool":
@@ -2823,6 +2874,7 @@ def verify_plan_node(state: TripPlannerState) -> Dict[str, Any]:
             })
 
     days = final_plan.get("days", [])
+    max_attractions = max(1, int(getattr(request, "max_attractions_per_day", 4) or 4))
     if len(days) != request.travel_days:
         violations.append({
             "type": "days_mismatch",
@@ -2841,8 +2893,24 @@ def verify_plan_node(state: TripPlannerState) -> Dict[str, Any]:
                 day_violations.append(f"Missing field: {field}")
 
         attractions = day.get("attractions", [])
-        if len(attractions) < 2:
-            day_violations.append(f"Too few attractions: expected at least 2, got {len(attractions)}")
+        if len(attractions) > max_attractions:
+            violations.append({
+                "type": "attraction_limit_exceeded",
+                "day_index": i,
+                "severity": "high",
+                "fixable": True,
+                "message": (
+                    f"Day {i + 1} has {len(attractions)} attractions but the request allows "
+                    f"at most {max_attractions}"
+                ),
+                "expected": max_attractions,
+                "actual": len(attractions),
+            })
+        minimum_attractions = min(2, max_attractions)
+        if len(attractions) < minimum_attractions:
+            day_violations.append(
+                f"Too few attractions: expected at least {minimum_attractions}, got {len(attractions)}"
+            )
 
         meals = day.get("meals", [])
         if len(meals) < 3:
@@ -2983,37 +3051,114 @@ def _build_fallback_day(request: Any, day_index: int) -> dict[str, Any]:
 
 
 
-def _rebuild_budget(plan: dict[str, Any]) -> None:
+def _transport_daily_party_estimate(request: Any, party_size: int) -> int:
+    mode = str(getattr(request, "transportation", "") or "").lower() if request is not None else ""
+    if any(term in mode for term in ("\u81ea\u9a7e", "driv", "car")):
+        return 180
+    if any(term in mode for term in ("\u6b65\u884c", "walk")):
+        return 0
+    if any(term in mode for term in ("\u6df7\u5408", "mixed", "taxi", "\u6253\u8f66")):
+        return 60 * party_size
+    return 30 * party_size
+
+
+def _fallback_hotel_party_cost(request: Any, party_size: int) -> int:
+    accommodation = str(getattr(request, "accommodation", "") or "").lower() if request is not None else ""
+    if _is_no_hotel_accommodation(accommodation):
+        return 0
+    rooms = max(1, (party_size + 1) // 2)
+    if any(term in accommodation for term in ("\u8c6a\u534e", "\u9ad8\u7aef", "luxury", "premium")):
+        return 900 * rooms
+    if any(term in accommodation for term in ("\u8212\u9002", "comfort")):
+        return 480 * rooms
+    return 280 * rooms
+
+
+def _rebuild_budget(plan: dict[str, Any], request: Any | None = None) -> None:
     days = plan.get("days")
     if not isinstance(days, list):
         return
 
+    party_size = max(1, int(getattr(request, "party_size", plan.get("party_size", 1)) or 1))
+    plan["party_size"] = party_size
     total_attractions = 0
     total_hotels = 0
     total_meals = 0
     total_transportation = 0
 
-    for day in days:
+    hotel_nights = max(0, len(days) - 1)
+    actual_transport_total = 0
+    day_costs: list[int] = []
+    for day_index, day in enumerate(days):
         if not isinstance(day, dict):
             continue
+        day_attractions = 0
+        day_meals = 0
+        day_hotel = 0
         for attraction in day.get("attractions", []) or []:
-            total_attractions += int(attraction.get("ticket_price", 0) or 0)
+            cost = int(attraction.get("ticket_price", 0) or 0) * party_size
+            total_attractions += cost
+            day_attractions += cost
         for meal in day.get("meals", []) or []:
-            total_meals += int(meal.get("estimated_cost", 0) or 0)
+            cost = int(meal.get("estimated_cost", 0) or 0)
+            meal_party_size = int(meal.get("party_size", 0) or 0)
+            if meal_party_size != party_size:
+                cost *= party_size
+                meal["party_size"] = party_size
+            total_meals += cost
+            day_meals += cost
         hotel = day.get("hotel") or {}
-        if isinstance(hotel, dict):
-            total_hotels += int(hotel.get("estimated_cost", 0) or 0)
+        if isinstance(hotel, dict) and hotel and day_index < hotel_nights:
+            cost = int(hotel.get("estimated_cost", 0) or 0)
+            if cost <= 0:
+                cost = _fallback_hotel_party_cost(request, party_size)
+                hotel["estimated_cost"] = cost
+                hotel["pricing_basis"] = "fallback estimate from accommodation level and party size"
+            total_hotels += cost
+            day_hotel += cost
         for item in day.get("timeline", []) or []:
             if isinstance(item, dict) and item.get("activity_type") == "transport":
-                total_transportation += int(item.get("cost", 0) or 0)
+                actual_transport_total += int(item.get("cost", 0) or 0)
+        day_costs.append(day_attractions + day_meals + day_hotel)
 
+    if actual_transport_total > 0:
+        total_transportation = actual_transport_total
+        daily_transport = 0
+    else:
+        daily_transport = _transport_daily_party_estimate(request, party_size)
+        total_transportation = daily_transport * len(days)
+
+    for index, day in enumerate(days):
+        if isinstance(day, dict):
+            day["total_cost"] = (day_costs[index] if index < len(day_costs) else 0) + daily_transport
+
+    total = total_attractions + total_hotels + total_meals + total_transportation
     plan["budget"] = {
         "total_attractions": total_attractions,
         "total_hotels": total_hotels,
         "total_meals": total_meals,
         "total_transportation": total_transportation,
-        "total": total_attractions + total_hotels + total_meals + total_transportation,
+        "total": total,
     }
+    max_budget = int(getattr(request, "max_budget", 0) or 0) if request is not None else 0
+    plan["budget_usage"] = {
+        "total_budget": max_budget or total,
+        "used_budget": total,
+        "remaining_budget": max(0, max_budget - total) if max_budget else 0,
+        "breakdown": {
+            "attractions": total_attractions,
+            "hotels": total_hotels,
+            "meals": total_meals,
+            "transportation": total_transportation,
+        },
+        "over_budget": bool(max_budget and total > max_budget),
+        "over_budget_amount": max(0, total - max_budget) if max_budget else 0,
+    }
+    warnings = list(plan.get("warnings") or [])
+    warnings.append(
+        f"Budget is an estimated party total for {party_size} traveler(s); restaurant and hotel prices require confirmation."
+    )
+    plan["warnings"] = _dedupe_text_list(warnings)
 
 
 def _safe_int_value(value: Any, default: int = 0) -> int:
@@ -3104,6 +3249,7 @@ def _normalize_plan_days(
         days.append(_build_fallback_day(request, len(days)))
 
     source_attraction_lookup = _build_attraction_lookup(source_attractions)
+    max_attractions = max(1, int(getattr(request, "max_attractions_per_day", 4) or 4))
 
     for idx, day in enumerate(days):
         if not isinstance(day, dict):
@@ -3129,6 +3275,8 @@ def _normalize_plan_days(
             hotel["distance"] = str(hotel.get("distance") or "")
             hotel["type"] = str(hotel.get("type") or request.accommodation)
             hotel["estimated_cost"] = _safe_int_value(hotel.get("estimated_cost"), 0)
+            hotel["room_count"] = max(1, _safe_int_value(hotel.get("room_count"), 1))
+            hotel["pricing_basis"] = str(hotel.get("pricing_basis") or "")
 
         normalized_attractions: list[dict[str, Any]] = []
         for attraction_index, attraction in enumerate(day.get("attractions") or []):
@@ -3153,7 +3301,12 @@ def _normalize_plan_days(
             attraction["poi_id"] = str(attraction.get("poi_id") or attraction.get("id") or "")
             attraction["ticket_price"] = _safe_int_value(attraction.get("ticket_price"), 0)
             normalized_attractions.append(attraction)
-        day["attractions"] = normalized_attractions
+        day["attractions"] = normalized_attractions[:max_attractions]
+        kept_attraction_names = {
+            _normalize_lookup_key(item.get("name"))
+            for item in day["attractions"]
+            if item.get("name")
+        }
 
         normalized_meals: list[dict[str, Any]] = []
         for meal_index, meal in enumerate(day.get("meals") or []):
@@ -3163,6 +3316,15 @@ def _normalize_plan_days(
             meal["name"] = str(meal.get("name") or meal["type"])
             meal["description"] = str(meal.get("description") or meal["name"])
             meal["estimated_cost"] = _safe_int_value(meal.get("estimated_cost"), 0)
+            meal["per_person_cost"] = (
+                _safe_int_value(meal.get("per_person_cost"), 0)
+                if meal.get("per_person_cost") is not None
+                else None
+            )
+            meal["party_size"] = max(1, _safe_int_value(meal.get("party_size"), 1))
+            meal["source_fact_ids"] = list(meal.get("source_fact_ids") or [])
+            meal["evidence_status"] = str(meal.get("evidence_status") or "estimate_only")
+            meal["address"] = str(meal.get("address") or "") or None
             meal["location"] = _normalize_location(meal.get("location")) if meal.get("location") else None
             normalized_meals.append(meal)
         day["meals"] = normalized_meals
@@ -3179,6 +3341,11 @@ def _normalize_plan_days(
                 item["duration"] = _safe_int_value(item.get("duration"), 0)
                 item["location"] = _normalize_location(item.get("location")) if item.get("location") else None
                 item["cost"] = _safe_int_value(item.get("cost"), 0)
+                if (
+                    item["activity_type"] == "attraction"
+                    and _normalize_lookup_key(item["activity_name"]) not in kept_attraction_names
+                ):
+                    continue
                 normalized_timeline.append(item)
             day["timeline"] = normalized_timeline
 
@@ -3234,7 +3401,7 @@ def normalize_trip_plan_payload(
     if not isinstance(plan.get("budget_usage"), dict):
         plan["budget_usage"] = None
     _normalize_plan_days(plan, request, source_attractions)
-    _rebuild_budget(plan)
+    _rebuild_budget(plan, request)
     return plan
 
 
@@ -3380,7 +3547,7 @@ def fix_plan_node(state: TripPlannerState) -> Dict[str, Any]:
                 patched_indexes.append(idx)
 
     _normalize_plan_days(working_plan, request)
-    _rebuild_budget(working_plan)
+    _rebuild_budget(working_plan, request)
 
     warnings = working_plan.get("warnings")
     if not isinstance(warnings, list):

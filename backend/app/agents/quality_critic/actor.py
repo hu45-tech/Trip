@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Literal
 
 from ...graph.state import TripPlannerState
-from ...graph.actor_runtime import _new_actor_run
+from ...graph.actor_runtime import _new_actor_run, timed_actor_node
 from ...graph.contracts import (
     QualityIssue,
     QualityReport,
@@ -147,11 +147,24 @@ def _real_repair_hotel_candidates(state: TripPlannerState) -> list[dict[str, Any
     return candidates
 
 
-def _default_repair_meals() -> list[dict[str, Any]]:
+def _real_repair_meal_candidates(state: TripPlannerState) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for fact in _copy_evidence_facts(state):
+        if fact.get("fact_type") != "restaurant_candidate":
+            continue
+        data = fact.get("data") if isinstance(fact.get("data"), dict) else {}
+        if not data.get("name"):
+            continue
+        candidates.append({**data, "source_fact_ids": [str(fact.get("fact_id"))] if fact.get("fact_id") else []})
+    return candidates
+
+
+def _default_repair_meals(party_size: int = 1) -> list[dict[str, Any]]:
+    party_size = max(1, int(party_size or 1))
     return [
-        {"type": "breakfast", "name": "早餐", "description": "Basic meal placeholder.", "estimated_cost": 0},
-        {"type": "lunch", "name": "午餐", "description": "Basic meal placeholder.", "estimated_cost": 0},
-        {"type": "dinner", "name": "晚餐", "description": "Basic meal placeholder.", "estimated_cost": 0},
+        {"type": "breakfast", "name": "\u9644\u8fd1\u65e9\u9910\uff08\u5f85\u786e\u8ba4\uff09", "description": "No verified restaurant POI available.", "estimated_cost": 35 * party_size, "per_person_cost": 35, "party_size": party_size, "evidence_status": "estimate_only"},
+        {"type": "lunch", "name": "\u9644\u8fd1\u5348\u9910\uff08\u5f85\u786e\u8ba4\uff09", "description": "No verified restaurant POI available.", "estimated_cost": 65 * party_size, "per_person_cost": 65, "party_size": party_size, "evidence_status": "estimate_only"},
+        {"type": "dinner", "name": "\u9644\u8fd1\u665a\u9910\uff08\u5f85\u786e\u8ba4\uff09", "description": "No verified restaurant POI available.", "estimated_cost": 80 * party_size, "per_person_cost": 80, "party_size": party_size, "evidence_status": "estimate_only"},
     ]
 
 
@@ -172,7 +185,10 @@ def _build_repair_day_from_real_context(
 
     existing_attractions = [item for item in repaired_day.get("attractions") or [] if isinstance(item, dict) and item.get("name")]
     if existing_attractions:
-        repaired_day["attractions"] = existing_attractions
+        max_attractions = max(1, int(getattr(request, "max_attractions_per_day", 4) or 4))
+        repaired_day["attractions"] = existing_attractions[:max_attractions]
+        if len(existing_attractions) > max_attractions:
+            changed_fields.append("days.attractions")
     else:
         candidates = _real_repair_attraction_candidates(state)
         if not candidates:
@@ -185,7 +201,29 @@ def _build_repair_day_from_real_context(
     if existing_meals:
         repaired_day["meals"] = existing_meals
     else:
-        repaired_day["meals"] = _default_repair_meals()
+        party_size = max(1, int(getattr(request, "party_size", 1) or 1))
+        restaurants = _real_repair_meal_candidates(state)
+        if restaurants:
+            repaired_day["meals"] = []
+            for offset, meal_type in enumerate(("breakfast", "lunch", "dinner")):
+                restaurant = restaurants[(day_index * 3 + offset) % len(restaurants)]
+                per_person = int(restaurant.get("per_person_estimate") or 60)
+                repaired_day["meals"].append(
+                    {
+                        "type": meal_type,
+                        "name": restaurant["name"],
+                        "address": restaurant.get("address"),
+                        "location": restaurant.get("location"),
+                        "description": "Selected from verified AMap restaurant evidence; price is estimated.",
+                        "estimated_cost": per_person * party_size,
+                        "per_person_cost": per_person,
+                        "party_size": party_size,
+                        "source_fact_ids": list(restaurant.get("source_fact_ids") or []),
+                        "evidence_status": "verified",
+                    }
+                )
+        else:
+            repaired_day["meals"] = _default_repair_meals(party_size)
         changed_fields.append("days.meals")
 
     if _is_no_hotel_accommodation(request.accommodation):
@@ -354,12 +392,13 @@ def _repair_plan_within_quality_boundary(
     if len(days) > request.travel_days:
         del days[request.travel_days:]
     _normalize_plan_days(repaired, request, (state.get("gathered_context") or {}).get("attractions"))
-    _rebuild_budget(repaired)
+    _rebuild_budget(repaired, request)
     if not actions:
         actions.append(RepairAction(action="fill_missing_field", reason="Rebuilt budget fields.", changed_fields=["budget"]))
     return repaired, actions, needs_reschedule
 
 
+@timed_actor_node("Quality Critic")
 def quality_critic_agent_node(state: TripPlannerState) -> Dict[str, Any]:
     print("[GRAPH] running Quality Critic Agent...")
     attempt_count = int(state.get("quality_attempts", 0) or 0)

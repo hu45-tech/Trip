@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -9,6 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from ..db.models import MemoryEmbedding, MemoryItem
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def create_memory_item(
@@ -82,7 +86,7 @@ def update_memory_item(
     memory_item.source_trip_plan_id = source_trip_plan_id
     if weight is not None:
         memory_item.weight = Decimal(str(weight))
-    memory_item.last_used_at = datetime.utcnow()
+    memory_item.last_used_at = _utc_now()
     db.flush()
     return memory_item
 
@@ -142,7 +146,7 @@ def list_recent_memories(
 def mark_memories_used(db: Session, memories: list[MemoryItem]) -> None:
     if not memories:
         return
-    now = datetime.utcnow()
+    now = _utc_now()
     for memory in memories:
         memory.last_used_at = now
     db.flush()

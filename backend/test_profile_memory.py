@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,6 +24,7 @@ from app.services.memory_service import (  # noqa: E402
     retrieve_relevant_memories,
     summarize_memory_context,
 )
+from app.repositories.memory_repository import _utc_now  # noqa: E402
 
 
 class FakeOllamaEmbeddingResponse:
@@ -57,6 +59,11 @@ class FakeOllamaClient:
 
 
 class ProfileMemoryTests(unittest.TestCase):
+    def test_memory_repository_utc_now_is_timezone_aware(self):
+        now = _utc_now()
+
+        self.assertIs(now.tzinfo, UTC)
+
     def test_profile_merges_confirmed_plan_feedback_signals(self):
         profile = _merge_profile_with_memory_drafts(
             _default_profile_payload(),

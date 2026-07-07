@@ -3,10 +3,144 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from functools import wraps
+from time import perf_counter
+from typing import Any, Callable
 
 import hashlib
 import json
+
+from ..config import build_langchain_run_config, is_langsmith_tracing_enabled
+
+
+def _safe_len(value: Any) -> int:
+    try:
+        return len(value or [])
+    except TypeError:
+        return 0
+
+
+def _actor_state_trace_summary(state: dict[str, Any]) -> dict[str, Any]:
+    request = state.get("request")
+    working_context = state.get("working_context") if isinstance(state.get("working_context"), dict) else {}
+    return {
+        "current_step": state.get("current_step"),
+        "city": getattr(request, "city", None),
+        "travel_days": getattr(request, "travel_days", None),
+        "quality_attempts": state.get("quality_attempts"),
+        "evidence_count": _safe_len(state.get("evidence_facts")),
+        "route_experience_cards": _safe_len(state.get("route_experience_cards")),
+        "actor_runs": _safe_len(state.get("actor_runs")),
+        "working_context_keys": sorted(str(key) for key in working_context.keys())[:20],
+    }
+
+
+def _actor_output_trace_summary(output: Any) -> dict[str, Any]:
+    if not isinstance(output, dict):
+        return {"output_type": type(output).__name__}
+    return {
+        "current_step": output.get("current_step"),
+        "keys": sorted(str(key) for key in output.keys())[:30],
+        "has_working_context": isinstance(output.get("working_context"), dict),
+        "has_route_strategy": isinstance(output.get("route_strategy"), dict),
+        "has_quality_report": isinstance(output.get("quality_report"), dict),
+    }
+
+
+def _invoke_actor_with_langsmith_trace(
+    actor_name: str,
+    node_func: Callable[[dict[str, Any]], dict[str, Any]],
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    if not is_langsmith_tracing_enabled():
+        return node_func(state)
+    try:
+        from langsmith import traceable
+    except Exception as exc:
+        print(f"[LANGSMITH] actor tracing unavailable for {actor_name}: {exc}", flush=True)
+        return node_func(state)
+
+    config = build_langchain_run_config(
+        f"Actor: {actor_name}",
+        extra_metadata={
+            "actor_name": actor_name,
+            "current_step": state.get("current_step"),
+            "quality_attempts": state.get("quality_attempts"),
+        },
+    )
+
+    def run_actor(trace_state: dict[str, Any]) -> dict[str, Any]:
+        return node_func(trace_state)
+
+    traced = traceable(
+        name=config["run_name"],
+        run_type="chain",
+        tags=config["tags"],
+        metadata=config["metadata"],
+        process_inputs=lambda _inputs: {"state": _actor_state_trace_summary(state)},
+        process_outputs=_actor_output_trace_summary,
+    )(run_actor)
+    return traced(state)
+
+
+def _start_actor_timer(actor_name: str) -> float:
+    """Start an actor timer and print the actor-level start marker."""
+    started_at = perf_counter()
+    print(f"[ACTOR][TIMING] actor={actor_name} start", flush=True)
+    return started_at
+
+
+def _actor_elapsed_ms(started_at: Any) -> float | None:
+    try:
+        return (perf_counter() - float(started_at)) * 1000
+    except (TypeError, ValueError):
+        return None
+
+
+def _print_actor_timing_done(
+    actor_name: str,
+    started_at: Any,
+    *,
+    status: str = "done",
+    current_step: str | None = None,
+    extra: str = "",
+) -> None:
+    elapsed_ms = _actor_elapsed_ms(started_at)
+    if elapsed_ms is None:
+        print(f"[ACTOR][TIMING] actor={actor_name} {status} elapsed_ms=unknown", flush=True)
+        return
+    step_text = f" current_step={current_step}" if current_step else ""
+    extra_text = f" {extra.strip()}" if extra.strip() else ""
+    print(
+        f"[ACTOR][TIMING] actor={actor_name} {status} elapsed_ms={elapsed_ms:.1f}{step_text}{extra_text}",
+        flush=True,
+    )
+
+
+def timed_actor_node(actor_name: str):
+    """Wrap a single-node actor and print actor-level elapsed time."""
+
+    def decorator(node_func: Callable[[dict[str, Any]], dict[str, Any]]):
+        @wraps(node_func)
+        def wrapped(state: dict[str, Any]) -> dict[str, Any]:
+            started_at = _start_actor_timer(actor_name)
+            try:
+                result = _invoke_actor_with_langsmith_trace(actor_name, node_func, state)
+                current_step = result.get("current_step") if isinstance(result, dict) else None
+                _print_actor_timing_done(actor_name, started_at, current_step=current_step)
+                return result
+            except Exception as exc:
+                elapsed_ms = _actor_elapsed_ms(started_at)
+                elapsed_text = f"{elapsed_ms:.1f}" if elapsed_ms is not None else "unknown"
+                print(
+                    f"[ACTOR][TIMING] actor={actor_name} failed elapsed_ms={elapsed_text} error={exc}",
+                    flush=True,
+                )
+                raise
+
+        return wrapped
+
+    return decorator
 
 
 def _copy_decision_ledger(state: dict[str, Any]) -> list[dict[str, Any]]:

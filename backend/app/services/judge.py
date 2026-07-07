@@ -21,7 +21,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 from pydantic import ValidationError
 
-from ..config import get_settings
+from ..config import build_langchain_run_config, get_settings
 
 # Keep rubric version explicit so regression comparison remains reproducible.
 RUBRIC_VERSION = "v1.0.0"
@@ -183,14 +183,18 @@ def _judge_with_llm(
             "schema": JudgeResult.model_json_schema(),
         },
     }
+    judge_model = model or settings.judge_model
+    run_config = build_langchain_run_config("Quality Judge LLM", model=judge_model)
     llm = ChatOpenAI(
         # Use dedicated judge model instead of the main generation model.
-        model=model or settings.judge_model,
+        model=judge_model,
         api_key=api_key,
         base_url=settings.llm_base_url,
         temperature=0,
         model_kwargs={"response_format": response_format},
-    )
+        tags=run_config["tags"],
+        metadata=run_config["metadata"],
+    ).with_config(run_config)
 
     # 使用中文提示词，和行程生成侧的语言保持一致，降低语义偏差。
     system_prompt = (

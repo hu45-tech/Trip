@@ -27,6 +27,10 @@ export interface Meal {
   location?: Location
   description?: string
   estimated_cost?: number
+  per_person_cost?: number
+  party_size?: number
+  source_fact_ids?: string[]
+  evidence_status?: 'verified' | 'estimate_only'
 }
 
 export interface Hotel {
@@ -38,6 +42,8 @@ export interface Hotel {
   distance: string
   type: string
   estimated_cost?: number
+  room_count?: number
+  pricing_basis?: string
 }
 
 export interface Budget {
@@ -112,6 +118,7 @@ export interface TripPlan {
   city: string
   start_date: string
   end_date: string
+  party_size?: number
   days: DayPlan[]
   weather_info: WeatherInfo[]
   overall_suggestions: string
@@ -148,6 +155,7 @@ export interface TripFormData {
   start_date: string
   end_date: string
   travel_days: number
+  party_size: number
   transportation: string
   accommodation: string
   preferences: string[]

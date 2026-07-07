@@ -163,6 +163,8 @@ class LangGraphTripPlanner:
         Returns:
             旅行计划和诊断信息
         """
+        total_started_at = perf_counter()
+        print("[LANGGRAPH][TOTAL_TIMING] trip_planning start", flush=True)
         try:
             print(f"\n{'='*60}")
             print("[LANGGRAPH] 开始执行工作流...")
@@ -183,6 +185,7 @@ class LangGraphTripPlanner:
                 "inferred_preferences": inferred_preferences,
                 "memory_candidates": list(memory_candidates or []),
                 "memory_context": {},
+                "travel_intent": {},
                 "travel_orchestration": {},
                 "info_scout_plan": {},
                 "info_scout_plan_id": 0,
@@ -192,13 +195,16 @@ class LangGraphTripPlanner:
                 "info_scout_processed_call_ids": [],
                 "route_strategy": {},
                 "scheduled_plan": None,
+                "rhythm_assessments": [],
                 "quality_report": {},
                 "actor_runs": [],
+                "actor_timing": {},
                 "quality_attempts": 0,
                 "sop_required": {
                     "weather_required": True,
                     "attractions_required": True,
                     "hotels_required": False,
+                    "restaurants_required": True,
                     "transit_required": False,
                     "local_events_optional": False,
                 },
@@ -206,12 +212,14 @@ class LangGraphTripPlanner:
                     "weather_done": False,
                     "attractions_done": False,
                     "hotels_done": False,
+                    "restaurants_done": False,
                     "transit_done": False,
                 },
                 "gathered_context": {
                     "attractions": [],
                     "weather": None,
                     "hotels": [],
+                    "restaurants": [],
                     "local_events": [],
                     "transit_evidence": [],
                 },
@@ -276,11 +284,16 @@ class LangGraphTripPlanner:
             # 打印验证统计
             verify_count = final_state.get("verify_count", 0)
             violations = final_state.get("violations")
+            total_elapsed_ms = (perf_counter() - total_started_at) * 1000
 
             print(f"\n{'='*60}")
             print("[LANGGRAPH] 旅行计划生成完成")
             print(f"   验证次数: {verify_count}")
             print(f"[LANGGRAPH] info_gathering loop_count: {loop_count}")
+            print(
+                f"[LANGGRAPH][TOTAL_TIMING] trip_planning done elapsed_ms={total_elapsed_ms:.1f} current_step={final_state.get('current_step')}",
+                flush=True,
+            )
 
             if violations:
                 print(f"   [WARN] 存在 {len(violations)} 个未解决的问题")
@@ -291,6 +304,11 @@ class LangGraphTripPlanner:
             return trip_plan, build_agent_diagnostics(final_state)
 
         except Exception as e:
+            total_elapsed_ms = (perf_counter() - total_started_at) * 1000
+            print(
+                f"[LANGGRAPH][TOTAL_TIMING] trip_planning failed elapsed_ms={total_elapsed_ms:.1f} error={e}",
+                flush=True,
+            )
             print(f"[LANGGRAPH] 生成旅行计划失败: {str(e)}")
             import traceback
             traceback.print_exc()

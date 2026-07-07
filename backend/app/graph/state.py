@@ -12,6 +12,7 @@ AllowedInfoToolName = Literal[
     "search_attractions_tool",
     "query_weather_tool",
     "search_hotels_tool",
+    "search_restaurants_tool",
     "search_local_events_tool",
     "estimate_transit_time_tool",
 ]
@@ -25,6 +26,7 @@ class SOPRequiredState(TypedDict):
     weather_required: bool
     attractions_required: bool
     hotels_required: bool
+    restaurants_required: bool
     transit_required: bool
     local_events_optional: bool
 
@@ -35,6 +37,7 @@ class SOPCompletedState(TypedDict):
     weather_done: bool
     attractions_done: bool
     hotels_done: bool
+    restaurants_done: bool
     transit_done: bool
 
 
@@ -54,6 +57,7 @@ class GatheredContextState(TypedDict):
     attractions: list[dict[str, Any]]
     weather: dict[str, Any] | list[dict[str, Any]] | None
     hotels: list[dict[str, Any]]
+    restaurants: list[dict[str, Any]]
     local_events: list[dict[str, Any]]
     transit_evidence: list[TransitEvidence]
 
@@ -66,6 +70,7 @@ class EvidenceFactState(TypedDict, total=False):
         "attraction_candidate",
         "weather_forecast",
         "hotel_candidate",
+        "restaurant_candidate",
         "local_event_candidate",
         "transit_time",
         "route_experience",
@@ -172,6 +177,7 @@ class WorkingContextState(TypedDict, total=False):
     trip: dict[str, Any]
     constraints: dict[str, Any]
     memory_context: dict[str, Any]
+    travel_intent: dict[str, Any]
     travel_orchestration: dict[str, Any]
     info_scout: dict[str, Any]
     route_strategy: dict[str, Any]
@@ -222,6 +228,7 @@ class ChecklistUpdate(TypedDict):
     weather_done: bool
     attractions_done: bool
     hotels_done: bool
+    restaurants_done: bool
     transit_done: bool
 
 
@@ -245,6 +252,7 @@ class TripPlannerState(TypedDict, total=False):
     memory_summary: str
     memory_candidates: list[dict[str, Any]]
     memory_context: dict[str, Any]
+    travel_intent: dict[str, Any]
     travel_orchestration: dict[str, Any]
     info_scout_plan: dict[str, Any]
     info_scout_plan_id: int
@@ -254,8 +262,10 @@ class TripPlannerState(TypedDict, total=False):
     info_scout_processed_call_ids: list[str]
     route_strategy: dict[str, Any]
     scheduled_plan: dict[str, Any] | None
+    rhythm_assessments: list[dict[str, Any]]
     quality_report: dict[str, Any]
     actor_runs: list[ActorRunState]
+    actor_timing: dict[str, Any]
     quality_attempts: int
     base_constraints: dict[str, Any]
 

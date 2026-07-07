@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from ..config import get_settings
+from ..config import build_langchain_run_config, get_settings
 from ..models.schemas import TripRequest
 
 MemoryConflictType = Literal[
@@ -198,13 +198,16 @@ def _call_memory_curator_llm(
             "schema": MemoryCuratorLLMOutput.model_json_schema(),
         },
     }
+    run_config = build_langchain_run_config("Memory Curator LLM", model=model)
     llm = ChatOpenAI(
         model=model,
         api_key=settings.llm_api_key,
         base_url=settings.llm_base_url,
         temperature=0,
         model_kwargs={"response_format": response_format},
-    )
+        tags=run_config["tags"],
+        metadata=run_config["metadata"],
+    ).with_config(run_config)
     system_prompt = (
         "你是旅行规划系统中的 Memory Curator Agent。"
         "你只能做三件事：冲突检测、优先级裁决、置信度调整。"
@@ -456,6 +459,7 @@ def _request_summary(request: TripRequest) -> dict[str, Any]:
         "start_date": request.start_date,
         "end_date": request.end_date,
         "travel_days": request.travel_days,
+        "party_size": request.party_size,
         "transportation": request.transportation,
         "accommodation": request.accommodation,
         "preferences": list(request.preferences or []),

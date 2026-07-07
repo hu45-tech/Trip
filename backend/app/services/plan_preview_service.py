@@ -10,7 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 
-from ..config import get_settings
+from ..config import build_langchain_run_config, get_settings
 from ..models.schemas import PlanDraft, TripRequest
 
 
@@ -46,12 +46,15 @@ def _generate_plan_draft_with_llm(
     user_feedback: str | None,
 ) -> PlanDraft:
     settings = get_settings()
+    run_config = build_langchain_run_config("Plan Preview LLM", model=settings.llm_model)
     llm = ChatOpenAI(
         model=settings.llm_model,
         api_key=settings.llm_api_key,
         base_url=settings.llm_base_url,
         temperature=0.4,
-    )
+        tags=run_config["tags"],
+        metadata=run_config["metadata"],
+    ).with_config(run_config)
     messages = [
         SystemMessage(
             content=(
@@ -108,6 +111,7 @@ def _build_fallback_plan_draft(
     required_sop = ["查询天气", "搜索景点"]
     if not _is_no_hotel_request(request):
         required_sop.append("搜索酒店")
+    required_sop.append("搜索餐厅")
 
     optional_tools = ["交通时间过滤"]
     if _should_offer_local_events(request, feedback):
@@ -119,7 +123,7 @@ def _build_fallback_plan_draft(
     return PlanDraft(
         request_summary=(
             f"{request.city}｜{request.start_date} 至 {request.end_date}｜"
-            f"{request.travel_days}天｜{request.accommodation}"
+            f"{request.travel_days}天｜{request.party_size}人｜{request.accommodation}"
         ),
         assumptions=assumptions,
         required_sop=required_sop,

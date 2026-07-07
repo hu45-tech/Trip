@@ -3,11 +3,12 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from ...graph.state import TripPlannerState
-from ...graph.actor_runtime import _new_actor_run
+from ...graph.actor_runtime import _new_actor_run, timed_actor_node
 from ...services.memory_curator_agent import curate_memory_context
 from ...graph.nodes import _attach_actor_run
 
 
+@timed_actor_node("Memory Curator")
 def memory_curator_node(state: TripPlannerState) -> Dict[str, Any]:
     """Run the explicit Memory Curator Agent before tool-facing actors."""
 

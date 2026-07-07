@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ..config import get_settings
+from ..config import build_langchain_run_config, get_settings
 
 TravelActor = Literal[
     "info_scout",
@@ -106,13 +106,16 @@ def _call_travel_orchestrator_llm(context: dict[str, Any]) -> TravelOrchestrator
             "schema": TravelOrchestratorDecision.model_json_schema(),
         },
     }
+    run_config = build_langchain_run_config("Travel Orchestrator LLM", model=model)
     llm = ChatOpenAI(
         model=model,
         api_key=settings.llm_api_key,
         base_url=settings.llm_base_url,
         temperature=0,
         model_kwargs={"response_format": response_format},
-    )
+        tags=run_config["tags"],
+        metadata=run_config["metadata"],
+    ).with_config(run_config)
     system_prompt = (
         "You are the Travel Orchestrator in a multi-agent trip-planning graph. "
         "Your only job is to choose the next actor from Working Context and explain the handoff. "
@@ -165,6 +168,7 @@ def _compact_orchestrator_context(working_context: dict[str, Any]) -> dict[str, 
         "trip": dict(working_context.get("trip") or {}),
         "constraints": dict(working_context.get("constraints") or {}),
         "memory_context": _summarize_memory_context(working_context.get("memory_context")),
+        "travel_intent": _summarize_travel_intent(working_context.get("travel_intent")),
         "info_scout": _summarize_info_scout_context(working_context.get("info_scout")),
         "route_strategy": _summarize_route_strategy(working_context.get("route_strategy")),
         "scheduler": _summarize_scheduler_context(working_context.get("scheduler")),
@@ -212,6 +216,22 @@ def _summarize_memory_context(memory_context: Any) -> dict[str, Any]:
         "selected_count": diagnostics.get("selected_count"),
         "suppressed_count": diagnostics.get("suppressed_count"),
         "conflict_count": diagnostics.get("conflict_count"),
+    }
+
+
+def _summarize_travel_intent(travel_intent: Any) -> dict[str, Any]:
+    if not isinstance(travel_intent, dict):
+        return {}
+    return {
+        "party_type": travel_intent.get("party_type"),
+        "budget_posture": travel_intent.get("budget_posture"),
+        "pace": travel_intent.get("pace"),
+        "hotel_quality_floor": travel_intent.get("hotel_quality_floor"),
+        "rhythm_preference": travel_intent.get("rhythm_preference"),
+        "dining_preference": travel_intent.get("dining_preference"),
+        "hard_constraints": list(travel_intent.get("hard_constraints") or [])[:8],
+        "soft_preferences": list(travel_intent.get("soft_preferences") or [])[:8],
+        "reason": str(travel_intent.get("reason") or "")[:400],
     }
 
 

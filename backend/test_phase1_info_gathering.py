@@ -39,6 +39,7 @@ from app.graph.nodes import (  # noqa: E402
     sop_bootstrap_node,
     travel_orchestrator_node,
     travel_orchestrator_router,
+    verify_plan_node,
 )
 from app.agents.tools import get_capability_tool  # noqa: E402
 from app.services.amap_service import _extract_poi_list  # noqa: E402
@@ -315,6 +316,7 @@ class InfoGatheringPhase1Tests(unittest.TestCase):
             "weather_done": True,
             "attractions_done": True,
             "hotels_done": True,
+            "restaurants_done": True,
             "transit_done": True,
         }
         state["ready_for_planning"] = True
@@ -502,6 +504,78 @@ class InfoGatheringPhase1Tests(unittest.TestCase):
         self.assertEqual(attraction.location.longitude, 113.948)
         self.assertEqual(attraction.location.latitude, 22.528)
         self.assertEqual(attraction.address, "娣卞湷甯傚崡灞卞尯婊ㄦ捣澶ч亾")
+
+    def test_normalize_trip_plan_payload_enforces_daily_attraction_limit_and_timeline(self):
+        request = self.build_request(max_attractions_per_day=4)
+        attractions = [
+            {
+                "name": f"Spot {index}",
+                "location": {"longitude": 121.4 + index / 100, "latitude": 31.2},
+            }
+            for index in range(5)
+        ]
+        raw_plan = {
+            "days": [
+                {
+                    "attractions": attractions,
+                    "meals": [],
+                    "timeline": [
+                        {
+                            "start_time": f"{9 + index:02d}:00",
+                            "end_time": f"{10 + index:02d}:00",
+                            "activity_type": "attraction",
+                            "activity_name": attraction["name"],
+                        }
+                        for index, attraction in enumerate(attractions)
+                    ],
+                }
+            ]
+        }
+
+        normalized = normalize_trip_plan_payload(raw_plan, request)
+
+        self.assertEqual(len(normalized["days"][0]["attractions"]), 4)
+        self.assertEqual(len(normalized["days"][0]["timeline"]), 4)
+        self.assertNotIn("Spot 4", [item["activity_name"] for item in normalized["days"][0]["timeline"]])
+
+    def test_verify_plan_rejects_daily_attraction_limit_violation(self):
+        request = self.build_request(max_attractions_per_day=4)
+        attractions = [
+            {
+                "name": f"Spot {index}",
+                "description": "verified",
+                "location": {"longitude": 121.4, "latitude": 31.2},
+            }
+            for index in range(5)
+        ]
+        state = {
+            "request": request,
+            "final_plan": {
+                "city": request.city,
+                "start_date": request.start_date,
+                "end_date": request.end_date,
+                "days": [
+                    {
+                        "date": request.start_date,
+                        "day_index": 0,
+                        "attractions": attractions,
+                        "meals": [
+                            {"type": "breakfast"},
+                            {"type": "lunch"},
+                            {"type": "dinner"},
+                        ],
+                    }
+                ],
+                "budget": {},
+            },
+        }
+
+        result = verify_plan_node(state)
+
+        violation = next(item for item in result["violations"] if item["type"] == "attraction_limit_exceeded")
+        self.assertEqual(violation["severity"], "high")
+        self.assertEqual(violation["expected"], 4)
+        self.assertEqual(violation["actual"], 5)
 
     def test_tool_results_are_wrapped_as_evidence_facts(self):
         state = self.base_state()
@@ -1379,6 +1453,8 @@ class InfoGatheringPhase1Tests(unittest.TestCase):
             {},
         )
         self.assertIn("working_context", diagnostics)
+        self.assertEqual(diagnostics["observability"]["provider"], "langsmith")
+        self.assertEqual(diagnostics["observability"]["project"], "trip-planner")
         self.assertIn("memory_curator", diagnostics)
         self.assertIn("travel_orchestrator", diagnostics)
         self.assertIn("agent_trace", diagnostics)

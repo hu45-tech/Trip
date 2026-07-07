@@ -2,6 +2,13 @@
   <main class="result-page">
     <div v-if="tripPlan" class="workspace">
       <aside class="side-nav">
+        <div class="side-brand">
+          <span>M</span>
+          <div>
+            <strong>MODERN JOURNEY</strong>
+            <small>TRIP DOSSIER</small>
+          </div>
+        </div>
         <div class="nav-top">
           <a-button class="back-button" @click="goBack">← 返回</a-button>
         </div>
@@ -31,6 +38,7 @@
       <section class="main-content">
         <header class="result-header" id="overview">
           <div>
+            <span class="result-kicker">CURATED TRIP / {{ tripPlan.start_date.slice(0, 4) }}</span>
             <div class="title-line">
               <h1>{{ tripPlan.city }} {{ tripDayCount }}日旅行计划</h1>
               <span class="saved-pill">{{ currentPlanId ? '已保存' : '本地缓存' }}</span>
@@ -224,11 +232,26 @@
                 </article>
               </div>
 
+              <div v-if="day.hotel" class="hotel-card">
+                <div class="hotel-card-header">
+                  <strong>{{ day.hotel.name }}</strong>
+                  <span>{{ day.hotel.type || day.accommodation }}</span>
+                </div>
+                <p>{{ day.hotel.address || day.accommodation }}</p>
+                <small>
+                  <span v-if="day.hotel.rating">评分 {{ day.hotel.rating }}</span>
+                  <span v-if="day.hotel.distance"> · {{ day.hotel.distance }}</span>
+                  <span v-if="day.hotel.estimated_cost"> · 每晚约 {{ formatCurrency(day.hotel.estimated_cost) }}</span>
+                </small>
+              </div>
+
               <div v-if="day.meals && day.meals.length" class="meal-grid">
                 <article v-for="meal in day.meals" :key="`${day.day_index}-${meal.type}-${meal.name}`">
                   <strong>{{ getMealLabel(meal.type) }} · {{ meal.name }}</strong>
-                  <span>{{ meal.description || meal.address || '餐饮推荐' }}</span>
-                  <small v-if="meal.estimated_cost">{{ formatCurrency(meal.estimated_cost) }}</small>
+                  <span>{{ meal.address || meal.description || '餐厅地址待确认' }}</span>
+                  <small v-if="meal.estimated_cost">
+                    {{ formatCurrency(meal.estimated_cost) }}（{{ meal.party_size || tripPlan.party_size || 1 }}人估算）
+                  </small>
                 </article>
               </div>
             </a-collapse-panel>
@@ -236,7 +259,7 @@
         </section>
 
         <section id="budget" v-if="tripPlan.budget || tripPlan.budget_usage" class="budget-section">
-          <div class="section-title">预算明细</div>
+          <div class="section-title">预算明细（{{ tripPlan.party_size || 1 }}人全程估算）</div>
           <div class="budget-detail-grid">
             <article v-if="tripPlan.budget" class="budget-detail-card">
               <span>景点门票</span><strong>{{ formatCurrency(tripPlan.budget.total_attractions) }}</strong>
@@ -249,6 +272,9 @@
             </article>
             <article v-if="tripPlan.budget" class="budget-detail-card">
               <span>交通费用</span><strong>{{ formatCurrency(tripPlan.budget.total_transportation) }}</strong>
+            </article>
+            <article v-if="tripPlan.budget_usage" class="budget-detail-card total">
+              <span>预计使用</span><strong>{{ formatCurrency(tripPlan.budget_usage.used_budget) }}</strong>
             </article>
             <article v-if="tripPlan.budget_usage" class="budget-detail-card total">
               <span>剩余预算</span><strong>{{ formatCurrency(tripPlan.budget_usage.remaining_budget) }}</strong>
@@ -412,8 +438,16 @@ const visibleTimeline = computed<TimelineItem[]>(() => {
   }))
 })
 const recommendationCards = computed(() => {
-  const hotelCount = tripPlan.value?.days.filter(day => day.hotel).length || 0
-  const mealCount = tripPlan.value?.days.reduce((sum, day) => sum + (day.meals?.length || 0), 0) || 0
+  const hotelCount = new Set(
+    tripPlan.value?.days.map(day => day.hotel?.name).filter((name): name is string => Boolean(name)) || []
+  ).size
+  const mealCount = new Set(
+    tripPlan.value?.days.flatMap(day =>
+      (day.meals || [])
+        .filter(meal => meal.evidence_status === 'verified')
+        .map(meal => meal.name)
+    ) || []
+  ).size
   return [
     { title: '景点推荐', count: `${totalAttractions.value} 个景点`, desc: '历史文化与自然风光', icon: '▲', tone: 'blue' },
     { title: '酒店推荐', count: `${hotelCount} 家酒店`, desc: '舒适型为主', icon: '▣', tone: 'purple' },
@@ -1683,6 +1717,40 @@ const drawRoutes = async (AMap: any, attractions: any[]) => {
   margin-top: 12px;
 }
 
+.hotel-card {
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid #d8e8f4;
+  border-radius: 8px;
+  background: #f8fcff;
+}
+
+.hotel-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hotel-card-header strong {
+  color: #1f3552;
+}
+
+.hotel-card-header span,
+.hotel-card p,
+.hotel-card small {
+  color: #67758d;
+}
+
+.hotel-card p {
+  margin: 8px 0 0;
+}
+
+.hotel-card small {
+  display: block;
+  margin-top: 6px;
+}
+
 .meal-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1899,3 +1967,5 @@ const drawRoutes = async (AMap: any, attractions: any[]) => {
   }
 }
 </style>
+
+<style scoped src="../styles/result-refined.css"></style>

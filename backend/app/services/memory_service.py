@@ -76,6 +76,7 @@ def build_request_query_text(request: TripRequest) -> str:
             f"城市: {request.city}",
             f"日期: {request.start_date} - {request.end_date}",
             f"出行天数: {request.travel_days}",
+            f"出行人数: {request.party_size}",
             f"交通方式: {request.transportation}",
             f"住宿偏好: {request.accommodation}",
             f"偏好标签: {', '.join(request.preferences) if request.preferences else '未填写'}",

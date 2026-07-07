@@ -8,7 +8,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Send
 
 from ...graph.state import TripPlannerState
-from ...graph.actor_runtime import _new_actor_run
+from ...graph.actor_runtime import _new_actor_run, _print_actor_timing_done, _start_actor_timer
 from ...graph.contracts import (
     INFO_GATHERING_TOOL_NAMES,
     REQUIRED_INFO_TOOL_BY_FLAG,
@@ -41,6 +41,7 @@ def _info_scout_failure_text(tool_name: str) -> str:
         "search_attractions_tool": "Attraction lookup failed.",
         "query_weather_tool": "Weather lookup failed.",
         "search_hotels_tool": "Hotel lookup failed.",
+        "search_restaurants_tool": "Restaurant lookup failed.",
         "search_local_events_tool": "Local events lookup failed.",
         "estimate_transit_time_tool": "Transit estimation failed.",
     }.get(tool_name, "Tool execution failed.")
@@ -131,6 +132,7 @@ def _build_info_scout_plan_prompt(state: TripPlannerState) -> list[Any]:
             "start_date": request.start_date,
             "end_date": request.end_date,
             "travel_days": request.travel_days,
+            "party_size": max(1, int(getattr(request, "party_size", 1) or 1)),
             "transportation": request.transportation,
             "accommodation": request.accommodation,
             "preferences": list(request.preferences or []),
@@ -144,12 +146,13 @@ def _build_info_scout_plan_prompt(state: TripPlannerState) -> list[Any]:
             "role": "Info Scout only plans tool execution. It does not call tools and does not plan the itinerary.",
             "stage_rule": "Stages run serially; parallel_calls in one stage run via Send fan-out.",
             "transit_rule": "estimate_transit_time_tool must be in a later stage when it depends on attraction/hotel evidence.",
+            "meal_rule": "search_restaurants_tool provides the only grounded restaurant candidates for meals.",
         },
     }
     system_prompt = (
         "You are Info Scout Agent. Return only an InfoScoutPlan JSON. "
         "Plan evidence collection tools; do not invent tool results and do not generate an itinerary. "
-        "Never skip required tools. Use local events only as optional enrichment."
+        "Never skip required tools, including restaurant evidence. Use local events only as optional enrichment."
     )
     return [
         SystemMessage(content=system_prompt),
@@ -164,6 +167,18 @@ def _call_info_scout_llm_plan(state: TripPlannerState) -> InfoScoutPlan:
     if not isinstance(payload, dict):
         raise ValueError("Info Scout LLM did not return a JSON object.")
     return InfoScoutPlan.model_validate(payload)
+
+
+def _sanitize_tool_input(tool_name: str, state: TripPlannerState, proposed: dict[str, Any] | None) -> dict[str, Any]:
+    default_input = _tool_input_for_step(tool_name, state)
+    if not isinstance(proposed, dict) or not proposed:
+        return default_input
+    merged = {**default_input, **proposed}
+    if tool_name in {"search_hotels_tool", "search_restaurants_tool"}:
+        merged["intent_profile"] = default_input.get("intent_profile") or {}
+    if tool_name == "search_restaurants_tool":
+        merged["party_size"] = default_input["party_size"]
+    return merged
 
 
 def _sanitize_info_scout_plan(state: TripPlannerState, plan: InfoScoutPlan) -> InfoScoutPlan:
@@ -188,7 +203,7 @@ def _sanitize_info_scout_plan(state: TripPlannerState, plan: InfoScoutPlan) -> I
             calls.append(
                 InfoScoutToolCall(
                     tool_name=call.tool_name,
-                    tool_input=call.tool_input or _tool_input_for_step(call.tool_name, state),
+                    tool_input=_sanitize_tool_input(call.tool_name, state, call.tool_input),
                     purpose=call.purpose,
                 )
             )
@@ -265,11 +280,16 @@ def info_scout_agent_node(state: TripPlannerState) -> Dict[str, Any]:
         plan = _rule_based_info_scout_plan(state)
 
     plan_id = int(state.get("info_scout_plan_id", 0) or 0) + 1
+    actor_started_at = _start_actor_timer("Info Scout")
+    actor_timing = dict(state.get("actor_timing") or {})
+    actor_timing["info_scout_started_at"] = actor_started_at
+    actor_timing["info_scout_plan_id"] = plan_id
     result = {
         "info_scout_plan": plan.model_dump(mode="json"),
         "info_scout_plan_id": plan_id,
         "info_scout_stage_index": 0,
         "info_scout_processed_call_ids": list(state.get("info_scout_processed_call_ids") or []),
+        "actor_timing": actor_timing,
         "current_step": "info_scout_planned",
     }
     planned_tools = [
@@ -359,7 +379,6 @@ def info_scout_tool_worker_node(state: TripPlannerState) -> Dict[str, Any]:
                 "tool_result": tool_result,
             }
         ],
-        "current_step": "info_scout_tool_executed",
     }
 
 
@@ -408,6 +427,22 @@ def info_scout_collect_node(state: TripPlannerState) -> Dict[str, Any]:
     evidence_facts = [
         item for item in list(result.get("evidence_facts") or []) if isinstance(item, dict)
     ]
+    remaining_stages = max(0, len(plan.get("stages") or []) - stage_index)
+    actor_timing = dict(state.get("actor_timing") or {})
+    actor_started_at = actor_timing.get("info_scout_started_at")
+    if actor_started_at is not None and int(actor_timing.get("info_scout_plan_id", current_plan_id) or 0) == current_plan_id:
+        timing_status = "done" if remaining_stages == 0 else "partial"
+        _print_actor_timing_done(
+            "Info Scout",
+            actor_started_at,
+            status=timing_status,
+            current_step=result["current_step"],
+            extra=f"stage={stage_index - 1} remaining_stages={remaining_stages}",
+        )
+        if remaining_stages == 0:
+            actor_timing.pop("info_scout_started_at", None)
+            actor_timing.pop("info_scout_plan_id", None)
+        result["actor_timing"] = actor_timing
     actor_run = _new_actor_run(
         actor_name="Info Scout",
         goal="Collect normalized travel evidence from approved tools.",
@@ -438,7 +473,7 @@ def info_scout_collect_node(state: TripPlannerState) -> Dict[str, Any]:
             "stage_index": stage_index - 1,
             "tool_calls": len(worker_results),
             "ready_for_planning": result["ready_for_planning"],
-            "remaining_stages": max(0, len(plan.get("stages") or []) - stage_index),
+            "remaining_stages": remaining_stages,
         },
     )
     return result

@@ -3,7 +3,10 @@
     <header class="home-topbar">
       <div class="brand">
         <span class="brand-mark">M</span>
-        <span>智能旅行助手</span>
+        <span class="brand-copy">
+          <strong>MODERN JOURNEY</strong>
+          <small>智能旅行助手</small>
+        </span>
       </div>
       <div class="health-pill" :class="{ offline: !backendHealthy }">
         <span class="health-dot"></span>
@@ -13,8 +16,10 @@
 
     <section class="hero">
       <div class="hero-copy">
+        <span class="hero-kicker">TRIP PLANNER · 2026</span>
         <h1>智能旅行规划助手</h1>
-        <p>告诉我们你的偏好，AI 为你生成专属旅行计划</p>
+        <p>从真实信息出发，把偏好、预算与时间，编排成一份值得期待的旅程。</p>
+        <div class="hero-coordinate">31.2304° N&nbsp;&nbsp; 121.4737° E</div>
       </div>
     </section>
 
@@ -122,6 +127,20 @@
           </div>
 
           <div class="grid budget-grid">
+            <a-form-item name="party_size" :rules="[{ required: true, message: '请输入出行人数' }]">
+              <template #label>出行人数</template>
+              <a-input-number
+                v-model:value="formData.party_size"
+                :min="1"
+                :max="20"
+                :step="1"
+                size="large"
+                style="width: 100%"
+              >
+                <template #addonAfter>人</template>
+              </a-input-number>
+            </a-form-item>
+
             <a-form-item name="max_budget">
               <template #label>总预算</template>
               <a-input-number
@@ -365,6 +384,7 @@ interface HomeFormState {
   start_date: Dayjs | null
   end_date: Dayjs | null
   travel_days: number
+  party_size: number | null
   transportation: string
   accommodation: string
   preferences: string[]
@@ -406,13 +426,14 @@ const accommodationOptions = [
   { value: '不住宿（当天往返）', label: '当天往返' }
 ]
 
-const preferenceOptions = ['历史文化', '自然风光', '美食', '购物', '艺术', '休闲']
+const preferenceOptions = ['历史文化', '自然风光', '美食', '亲子游', '购物', '艺术', '休闲']
 
 const formData = reactive<HomeFormState>({
   city: '',
   start_date: null,
   end_date: null,
   travel_days: 1,
+  party_size: 1,
   transportation: '公共交通',
   accommodation: '经济型酒店',
   preferences: [],
@@ -421,7 +442,7 @@ const formData = reactive<HomeFormState>({
   budget_per_day: undefined,
   daily_start_time: undefined,
   daily_end_time: undefined,
-  max_attractions_per_day: undefined
+  max_attractions_per_day: 4
 })
 
 onMounted(async () => {
@@ -484,7 +505,24 @@ const buildTripRequest = (): TripFormData | null => {
     return null
   }
 
+  const partySize = formData.party_size
+  if (partySize === null || !Number.isInteger(partySize) || partySize < 1 || partySize > 20) {
+    message.error('出行人数必须是 1 到 20 之间的整数')
+    return null
+  }
+
   if (!validateBudget()) {
+    return null
+  }
+
+  const maxAttractionsPerDay = formData.max_attractions_per_day
+  if (
+    maxAttractionsPerDay === undefined ||
+    !Number.isInteger(maxAttractionsPerDay) ||
+    maxAttractionsPerDay < 1 ||
+    maxAttractionsPerDay > 10
+  ) {
+    message.error('每天最多景点数必须是 1 到 10 之间的整数')
     return null
   }
 
@@ -493,6 +531,7 @@ const buildTripRequest = (): TripFormData | null => {
     start_date: formData.start_date.format('YYYY-MM-DD'),
     end_date: formData.end_date.format('YYYY-MM-DD'),
     travel_days: formData.travel_days,
+    party_size: partySize,
     transportation: formData.transportation,
     accommodation: formData.accommodation,
     preferences: [...formData.preferences],
@@ -501,7 +540,7 @@ const buildTripRequest = (): TripFormData | null => {
     budget_per_day: formData.budget_per_day,
     daily_start_time: formData.daily_start_time ? formData.daily_start_time.format('HH:mm') : undefined,
     daily_end_time: formData.daily_end_time ? formData.daily_end_time.format('HH:mm') : undefined,
-    max_attractions_per_day: formData.max_attractions_per_day
+    max_attractions_per_day: maxAttractionsPerDay
   }
 }
 
@@ -1315,3 +1354,5 @@ const handleConfirmPlan = async () => {
   }
 }
 </style>
+
+<style scoped src="../styles/home-refined.css"></style>

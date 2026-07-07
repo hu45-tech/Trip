@@ -3,6 +3,7 @@
 from .attractions_tool import SearchAttractionsInput, search_attractions_tool
 from .hotels_tool import SearchHotelsInput, search_hotels_tool
 from .local_events_tool import SearchLocalEventsInput, search_local_events_tool
+from .restaurants_tool import SearchRestaurantsInput, search_restaurants_tool
 from .transit_tool import EstimateTransitTimeInput, estimate_transit_time_tool
 from .weather_tool import QueryWeatherInput, query_weather_tool
 
@@ -12,6 +13,7 @@ CAPABILITY_TOOLS = {
     "search_attractions_tool": search_attractions_tool,
     "search_hotels_tool": search_hotels_tool,
     "search_local_events_tool": search_local_events_tool,
+    "search_restaurants_tool": search_restaurants_tool,
 }
 
 
@@ -30,9 +32,11 @@ __all__ = [
     "SearchAttractionsInput",
     "SearchHotelsInput",
     "SearchLocalEventsInput",
+    "SearchRestaurantsInput",
     "estimate_transit_time_tool",
     "query_weather_tool",
     "search_attractions_tool",
     "search_hotels_tool",
     "search_local_events_tool",
+    "search_restaurants_tool",
 ]
