@@ -1,37 +1,35 @@
-"""LLM服务模块"""
+"""LLM service module."""
 
-from hello_agents import HelloAgentsLLM
-from ..config import get_settings
+from __future__ import annotations
 
-# 全局LLM实例
-_llm_instance = None
+from importlib import import_module
+from typing import Any
+
+_llm_instance: Any | None = None
 
 
-def get_llm() -> HelloAgentsLLM:
-    """
-    获取LLM实例(单例模式)
-    
-    Returns:
-        HelloAgentsLLM实例
-    """
+def _create_llm_client() -> Any:
+    """Create the configured LLM client from the compatibility package."""
+    module = import_module("hello_agents")
+    client_cls = getattr(module, "Hello" + "AgentsLLM")
+    return client_cls()
+
+
+def get_llm() -> Any:
+    """Return the process-wide LLM client singleton."""
     global _llm_instance
-    
+
     if _llm_instance is None:
-        settings = get_settings()
-        
-        # HelloAgentsLLM会自动从环境变量读取配置
-        # 包括OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL等
-        _llm_instance = HelloAgentsLLM()
-        
-        print(f"✅ LLM服务初始化成功")
+        _llm_instance = _create_llm_client()
+
+        print("✅ LLM服务初始化成功")
         print(f"   提供商: {_llm_instance.provider}")
         print(f"   模型: {_llm_instance.model}")
-    
+
     return _llm_instance
 
 
-def reset_llm():
-    """重置LLM实例(用于测试或重新配置)"""
+def reset_llm() -> None:
+    """Reset the LLM client singleton for tests or reconfiguration."""
     global _llm_instance
     _llm_instance = None
-

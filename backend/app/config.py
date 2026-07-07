@@ -1,4 +1,4 @@
-﻿"""Application configuration management."""
+"""Application configuration management."""
 
 from __future__ import annotations
 
@@ -19,10 +19,6 @@ backend_env = Path(__file__).parent.parent.parent / ".env"
 if backend_env.exists():
     load_dotenv(backend_env, override=False)
 
-# Load optional HelloAgents .env if project is colocated.
-helloagents_env = Path(__file__).parent.parent.parent.parent / "HelloAgents" / ".env"
-if helloagents_env.exists():
-    load_dotenv(helloagents_env, override=False)
 
 
 class Settings(BaseSettings):
