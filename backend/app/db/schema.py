@@ -16,6 +16,7 @@ def ensure_runtime_schema() -> None:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         Base.metadata.create_all(bind=conn)
         _patch_memory_embedding_dimension(conn)
+        _patch_memory_lifecycle_columns(conn)
         conn.execute(
             text(
                 """
@@ -83,3 +84,21 @@ def _patch_memory_embedding_dimension(conn) -> None:
             """
         )
     )
+
+
+def _patch_memory_lifecycle_columns(conn) -> None:
+    """Add lifecycle columns for installations created before memory v2."""
+    statements = [
+        "ALTER TABLE memory_episodes ADD COLUMN IF NOT EXISTS outcome JSONB NOT NULL DEFAULT '{}'::jsonb",
+        "ALTER TABLE memory_episodes ADD COLUMN IF NOT EXISTS outcome_updated_at TIMESTAMPTZ NULL",
+        "ALTER TABLE memory_items ADD COLUMN IF NOT EXISTS lifecycle_status TEXT NOT NULL DEFAULT 'candidate'",
+        "ALTER TABLE memory_items ADD COLUMN IF NOT EXISTS evidence_count INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE memory_items ADD COLUMN IF NOT EXISTS supporting_episode_ids JSONB NOT NULL DEFAULT '[]'::jsonb",
+        "ALTER TABLE memory_items ADD COLUMN IF NOT EXISTS promoted_at TIMESTAMPTZ NULL",
+        "ALTER TABLE memory_items ADD COLUMN IF NOT EXISTS suppressed_at TIMESTAMPTZ NULL",
+        "ALTER TABLE memory_items ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NULL",
+        "ALTER TABLE memory_items ADD COLUMN IF NOT EXISTS last_confirmed_at TIMESTAMPTZ NULL",
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_lifecycle_status_created_at ON memory_items (lifecycle_status, created_at)",
+    ]
+    for statement in statements:
+        conn.execute(text(statement))

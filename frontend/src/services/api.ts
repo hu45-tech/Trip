@@ -1,10 +1,17 @@
 ﻿import axios from 'axios'
 import type {
+  MemoryCorrectionRequest,
+  MemoryDetailResponse,
+  MemoryListResponse,
+  MemoryOperationResponse,
+  MemoryOverviewResponse,
   PlanPreviewRequest,
   PlanPreviewResponse,
   RouteInfo,
+  TripCompletionRequest,
   TripFormData,
   TripPlan,
+  TripPlanFeedbackRequest,
   TripPlanResponse,
   TripPlanUpdateRequest
 } from '@/types'
@@ -204,6 +211,32 @@ export async function updateTripPlan(planId: string, tripPlan: TripPlan, note?: 
   }
 }
 
+export async function submitTripFeedback(
+  planId: string,
+  payload: TripPlanFeedbackRequest
+): Promise<MemoryOperationResponse> {
+  try {
+    const response = await apiClient.post<MemoryOperationResponse>(`/api/trip/plans/${planId}/feedback`, payload)
+    return response.data
+  } catch (error: any) {
+    console.error('提交行程反馈失败:', error)
+    throw new Error(error.response?.data?.detail || error.message || '提交行程反馈失败')
+  }
+}
+
+export async function submitTripCompletion(
+  planId: string,
+  payload: TripCompletionRequest
+): Promise<MemoryOperationResponse> {
+  try {
+    const response = await apiClient.post<MemoryOperationResponse>(`/api/trip/plans/${planId}/completion`, payload)
+    return response.data
+  } catch (error: any) {
+    console.error('提交真实旅行结果失败:', error)
+    throw new Error(error.response?.data?.detail || error.message || '提交真实旅行结果失败')
+  }
+}
+
 export async function planMapRoute(payload: {
   origin_address: string
   destination_address: string
@@ -231,3 +264,73 @@ export async function healthCheck(): Promise<any> {
 }
 
 export default apiClient
+export async function getMemoryOverview(): Promise<MemoryOverviewResponse> {
+  try {
+    const response = await apiClient.get<MemoryOverviewResponse>('/api/trip/memories/overview')
+    return response.data
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '获取记忆概览失败')
+  }
+}
+
+export async function getMemories(params?: {
+  status?: string
+  category?: string
+  limit?: number
+  offset?: number
+}): Promise<MemoryListResponse> {
+  try {
+    const response = await apiClient.get<MemoryListResponse>('/api/trip/memories', { params })
+    return response.data
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '获取记忆列表失败')
+  }
+}
+
+export async function getMemoryDetail(memoryId: string): Promise<MemoryDetailResponse> {
+  try {
+    const response = await apiClient.get<MemoryDetailResponse>(`/api/trip/memories/${memoryId}`)
+    return response.data
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '获取记忆详情失败')
+  }
+}
+
+export async function confirmMemory(memoryId: string): Promise<MemoryOperationResponse> {
+  try {
+    const response = await apiClient.post<MemoryOperationResponse>(`/api/trip/memories/${memoryId}/confirm`)
+    return response.data
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '确认记忆失败')
+  }
+}
+
+export async function correctMemory(
+  memoryId: string,
+  payload: MemoryCorrectionRequest
+): Promise<MemoryOperationResponse> {
+  try {
+    const response = await apiClient.post<MemoryOperationResponse>(`/api/trip/memories/${memoryId}/correct`, payload)
+    return response.data
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '修正记忆失败')
+  }
+}
+
+export async function deleteMemory(memoryId: string): Promise<MemoryOperationResponse> {
+  try {
+    const response = await apiClient.delete<MemoryOperationResponse>(`/api/trip/memories/${memoryId}`)
+    return response.data
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '停用记忆失败')
+  }
+}
+
+export async function restoreMemory(memoryId: string): Promise<MemoryOperationResponse> {
+  try {
+    const response = await apiClient.post<MemoryOperationResponse>(`/api/trip/memories/${memoryId}/restore`)
+    return response.data
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '恢复记忆失败')
+  }
+}

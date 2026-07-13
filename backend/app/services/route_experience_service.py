@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from ..db.models import MemoryItem
 from ..models.schemas import TripRequest
 from ..repositories.memory_repository import (
+    MEMORY_ACTIVE,
     list_recent_memories,
     mark_memories_used,
     search_memories_by_embedding,
@@ -232,6 +233,7 @@ def _retrieve_memory_route_experience_cards(
         db,
         limit=limit + 1,
         memory_types=[ROUTE_EXPERIENCE_MEMORY_TYPE],
+        lifecycle_statuses=[MEMORY_ACTIVE],
     )
     if len(recent_candidates) <= limit:
         mark_memories_used(db, recent_candidates)
@@ -243,6 +245,7 @@ def _retrieve_memory_route_experience_cards(
         query_embedding=query_embedding,
         limit=limit,
         memory_types=[ROUTE_EXPERIENCE_MEMORY_TYPE],
+        lifecycle_statuses=[MEMORY_ACTIVE],
     )
     if not memories:
         memories = recent_candidates[:limit]
@@ -399,6 +402,50 @@ def extract_route_experience_memories(
             break
 
     return memory_drafts
+
+
+def extract_completed_route_experience_memories(
+    request: TripRequest,
+    plan_payload: dict[str, Any],
+    *,
+    rating: int,
+    feedback: str | None = None,
+    limit: int = 3,
+) -> list[MemoryDraft]:
+    """Build route evidence from the final saved plan after an actual trip outcome."""
+    outcome_status = "completed_positive" if rating >= 4 else "completed_neutral"
+    drafts = extract_route_experience_memories(request, plan_payload, limit=limit)
+    validated: list[MemoryDraft] = []
+    for draft in drafts:
+        metadata = dict(draft.metadata)
+        card = dict(metadata.get("route_experience_card") or {})
+        card["source_quality"] = "user_completed_trip"
+        card["source"] = "trip_completion"
+        card["support_count"] = max(int(card.get("support_count") or 1), 1)
+        card["confidence"] = 0.86 if rating >= 4 else 0.58
+        card["positive_signals"] = _dedupe_texts([
+            *[str(item) for item in card.get("positive_signals") or [] if str(item).strip()],
+            "user_completed_trip",
+            f"rating_{rating}",
+        ])
+        metadata.update(
+            {
+                "source": "trip_completion",
+                "outcome_status": outcome_status,
+                "rating": rating,
+                "feedback": str(feedback or "").strip()[:500],
+                "route_experience_card": card,
+            }
+        )
+        validated.append(
+            MemoryDraft(
+                memory_type=ROUTE_EXPERIENCE_MEMORY_TYPE,
+                content=_render_route_card_content(card),
+                metadata=metadata,
+                weight=float(card["confidence"]),
+            )
+        )
+    return validated
 
 
 def _decision_point(

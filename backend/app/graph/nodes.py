@@ -1916,7 +1916,22 @@ def _build_hard_restraints_block(state: TripPlannerState) -> str:
     if request.max_walking_time is not None:
         must_rules.append(f"Single walking segment must be <= {request.max_walking_time} minutes.")
 
-    prefer_rules = []
+    memory_context = state.get("memory_context") if isinstance(state.get("memory_context"), dict) else {}
+    curated_hard_constraints = [
+        str(item).strip()
+        for item in (memory_context.get("hard_constraints") or [])
+        if str(item).strip()
+    ]
+    for item in curated_hard_constraints:
+        rendered = f"Curated memory constraint: {item}"
+        if rendered not in must_rules:
+            must_rules.append(rendered)
+
+    prefer_rules = [
+        f"Curated memory preference: {item}"
+        for item in (memory_context.get("soft_preferences") or [])
+        if str(item).strip()
+    ]
     if request.avoid_rush_hour:
         prefer_rules.append("Avoid cross-area transfers during rush hour when possible.")
     if request.free_text_input:

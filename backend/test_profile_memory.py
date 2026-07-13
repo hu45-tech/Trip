@@ -163,6 +163,7 @@ class ProfileMemoryTests(unittest.TestCase):
         ]
 
         with (
+            patch("app.services.memory_service.expire_stale_memory_candidates") as expire_stale,
             patch("app.services.memory_service.list_recent_memories", return_value=memories) as list_recent,
             patch("app.services.memory_service.mark_memories_used") as mark_used,
             patch("app.services.memory_service.embed_text", side_effect=AssertionError("embedding should be skipped")),
@@ -175,7 +176,9 @@ class ProfileMemoryTests(unittest.TestCase):
             db,
             limit=6,
             memory_types=["preference", "dislike", "habit", "constraint", "summary"],
+            lifecycle_statuses=["active"],
         )
+        expire_stale.assert_called_once_with(db)
         mark_used.assert_called_once_with(db, memories)
         vector_search.assert_not_called()
 

@@ -41,6 +41,9 @@ class MemoryCandidate(BaseModel):
     weight: float = Field(default=1.0, ge=0, le=1)
     created_at: str | None = None
     source_trip_plan_id: str | None = None
+    scope: dict[str, Any] = Field(default_factory=dict)
+    supporting_episode_ids: list[str] = Field(default_factory=list)
+    explicit_feedback: bool = False
 
     @field_validator("memory_id", "memory_type", "content", mode="before")
     @classmethod
@@ -103,6 +106,9 @@ class MemoryCuratorResult(BaseModel):
     conflicts: list[MemoryConflict] = Field(default_factory=list)
     decisions: list[MemoryConflictDecision] = Field(default_factory=list)
     weight_adjustments: list[MemoryWeightAdjustment] = Field(default_factory=list)
+    hard_constraints: list[str] = Field(default_factory=list)
+    soft_preferences: list[str] = Field(default_factory=list)
+    contextual_experiences: list[dict[str, Any]] = Field(default_factory=list)
     selected_memories: list[dict[str, Any]] = Field(default_factory=list)
     suppressed_memories: list[dict[str, Any]] = Field(default_factory=list)
     diagnostics: dict[str, Any] = Field(default_factory=dict)
@@ -384,7 +390,16 @@ def _build_curator_result(
             selected.append(rendered)
 
     selected.sort(key=lambda item: float(item.get("adjusted_weight") or 0), reverse=True)
-    prompt_summary = _render_prompt_summary(selected)
+    hard_constraints, soft_preferences, contextual_experiences = _build_structured_memory_outputs(
+        request=request,
+        selected_memories=selected,
+    )
+    prompt_summary = _render_prompt_summary(
+        selected,
+        hard_constraints=hard_constraints,
+        soft_preferences=soft_preferences,
+        contextual_experiences=contextual_experiences,
+    )
     diagnostics = {
         "actor": "Memory Curator",
         "status": "completed" if selected else "skipped",
@@ -394,6 +409,9 @@ def _build_curator_result(
         "suppressed_count": len(suppressed),
         "conflict_count": len(conflicts),
         "adjustment_count": len(adjustments),
+        "hard_constraint_count": len(hard_constraints),
+        "soft_preference_count": len(soft_preferences),
+        "contextual_experience_count": len(contextual_experiences),
         "reason": _diagnostic_reason(evaluation_mode, conflicts, adjustments, error),
         "current_request": _request_summary(request),
     }
@@ -404,6 +422,9 @@ def _build_curator_result(
         conflicts=conflicts,
         decisions=decisions,
         weight_adjustments=adjustments,
+        hard_constraints=hard_constraints,
+        soft_preferences=soft_preferences,
+        contextual_experiences=contextual_experiences,
         selected_memories=selected,
         suppressed_memories=suppressed,
         diagnostics=diagnostics,
@@ -434,24 +455,96 @@ def _render_candidate(candidate: MemoryCandidate, adjusted_weight: float) -> dic
     }
 
 
-def _render_prompt_summary(selected_memories: list[dict[str, Any]]) -> str:
-    if not selected_memories:
-        return ""
-    profile_lines = []
-    evidence_lines = []
-    for memory in selected_memories[:6]:
-        line = f"- {memory.get('content')} (weight={memory.get('adjusted_weight')})"
-        if memory.get("memory_type") == "profile":
-            profile_lines.append(line)
-        else:
-            evidence_lines.append(line)
-    sections = []
-    if profile_lines:
-        sections.append("用户画像记忆：\n" + "\n".join(profile_lines))
-    if evidence_lines:
-        sections.append("经 Memory Curator 裁决后的近期行为证据：\n" + "\n".join(evidence_lines))
-    return "\n\n".join(sections)
+def _build_structured_memory_outputs(
+    *,
+    request: TripRequest,
+    selected_memories: list[dict[str, Any]],
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    """Translate selected evidence into planning-ready constraints, preferences, and scoped experience."""
+    hard_constraints = _request_hard_constraints(request)
+    soft_preferences: list[str] = []
+    contextual_experiences: list[dict[str, Any]] = []
 
+    for memory in selected_memories:
+        content = str(memory.get("content") or "").strip()
+        if not content:
+            continue
+        if _is_durable_memory_constraint(memory):
+            _append_unique(hard_constraints, content)
+        else:
+            _append_unique(soft_preferences, content)
+
+        scope = memory.get("scope") if isinstance(memory.get("scope"), dict) else {}
+        source = str(memory.get("source") or "")
+        if scope or source in {"edit", "plan_preview", "feedback"} or memory.get("memory_type") == "route_experience":
+            contextual_experiences.append(
+                {
+                    "memory_id": str(memory.get("memory_id") or ""),
+                    "summary": content,
+                    "scope": scope,
+                    "supporting_episode_ids": list(memory.get("supporting_episode_ids") or []),
+                    "adjusted_weight": float(memory.get("adjusted_weight") or 0.0),
+                    "priority": "low",
+                    "rule": "Current request and real-time tool evidence override this experience.",
+                }
+            )
+
+    return hard_constraints[:10], soft_preferences[:8], contextual_experiences[:6]
+
+
+def _request_hard_constraints(request: TripRequest) -> list[str]:
+    constraints = [
+        f"daily_attractions<={request.max_attractions_per_day}",
+        f"daily_time_window={request.daily_start_time}-{request.daily_end_time}",
+        f"min_rest_time>={request.min_rest_time}m",
+    ]
+    if request.max_budget is not None:
+        constraints.append(f"total_budget<={request.max_budget} CNY")
+    if request.budget_per_day is not None:
+        constraints.append(f"daily_budget<={request.budget_per_day} CNY")
+    if request.max_walking_time is not None:
+        constraints.append(f"single_walking_segment<={request.max_walking_time}m")
+    return constraints
+
+
+def _is_durable_memory_constraint(memory: dict[str, Any]) -> bool:
+    if not bool(memory.get("explicit_feedback")):
+        return False
+    if str(memory.get("memory_type") or "") not in {"constraint", "dislike"}:
+        return False
+    text = str(memory.get("content") or "").lower()
+    durable_tokens = ("不要", "避免", "必须", "严格", "无障碍", "轮椅", "过敏", "avoid", "must", "accessible")
+    return any(token in text for token in durable_tokens)
+
+
+def _append_unique(items: list[str], value: str) -> None:
+    normalized = value.strip()
+    if normalized and normalized not in items:
+        items.append(normalized)
+
+
+def _render_prompt_summary(
+    selected_memories: list[dict[str, Any]],
+    *,
+    hard_constraints: list[str],
+    soft_preferences: list[str],
+    contextual_experiences: list[dict[str, Any]],
+) -> str:
+    if not selected_memories and not hard_constraints:
+        return ""
+    sections: list[str] = []
+    if hard_constraints:
+        sections.append("Hard constraints (current request is authoritative):\n" + "\n".join(f"- {item}" for item in hard_constraints))
+    if soft_preferences:
+        sections.append("Soft preferences:\n" + "\n".join(f"- {item}" for item in soft_preferences))
+    if contextual_experiences:
+        lines = []
+        for item in contextual_experiences:
+            scope = item.get("scope") or {}
+            scope_text = json.dumps(scope, ensure_ascii=False, sort_keys=True) if scope else "general"
+            lines.append(f"- {item.get('summary')} [scope={scope_text}; low-priority experience]")
+        sections.append("Contextual experiences (never override current request or real-time tools):\n" + "\n".join(lines))
+    return "\n\n".join(sections)
 
 def _request_summary(request: TripRequest) -> dict[str, Any]:
     return {
@@ -518,6 +611,11 @@ def memory_item_to_candidate(memory: Any) -> dict[str, Any]:
         "weight": _clamp_weight(getattr(memory, "weight", 1.0) or 1.0),
         "created_at": created_at_value,
         "source_trip_plan_id": str(source_trip_plan_id) if source_trip_plan_id else None,
+        "scope": dict(meta.get("scope") or {}) if isinstance(meta.get("scope"), dict) else {},
+        "supporting_episode_ids": [
+            str(value) for value in (getattr(memory, "supporting_episode_ids", None) or []) if str(value).strip()
+        ],
+        "explicit_feedback": bool(meta.get("explicit_feedback")),
     }
 
 

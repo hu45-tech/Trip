@@ -6,7 +6,7 @@ Trip Planner 是一个面向真实旅行规划场景的智能行程系统。它�
 
 - 面向用户：输入目的地、日期、人数、预算、交通/住宿偏好、每日景点上限和自由需求，获得结构化旅行计划。
 - 面向工程：用 Actorized LangGraph 拆分“收集证据、路线取舍、时间线排程、质量修复”等职责，降低单个大 prompt 的不可控性。
-- 面向产品：先用 Plan Preview 校准方向，再触发真实工具查询和完整生成；生成后支持编辑、重排、版本保存与偏好沉淀。
+- 面向产品：先用 Plan Preview 校准方向，再触发真实工具查询和完整生成；生成后支持编辑、重排、版本保存、显式反馈与可由用户修正的长期记忆。
 
 ## 核心能力
 
@@ -17,8 +17,10 @@ Trip Planner 是一个面向真实旅行规划场景的智能行程系统。它�
 - 餐饮与预算联动：餐厅工具按人数估算费用，预算汇总区分景点、餐饮、酒店、交通。
 - 节奏感排程：Hybrid Scheduler 在确定性时间线基础上补充家庭/轻松/夜间活动等节奏判断。
 - 质量闭环：Quality Critic 合并结构校验、LLM-as-Judge、局部修复和必要重排。
-- 记忆增强：从历史请求、Plan Preview 反馈、编辑行为和路线经验中抽取可检索记忆，并由 Memory Curator 先裁决再注入。
-- 前端画报风：首页、预览页和结果页采用 Editorial Luxury & Glassmorphism 风格，使用电影感背景、暖玻璃卡片、深苔绿/燕麦白/陶土色调。
+- 记忆闭环：以 `MemoryEvent -> MemoryEpisode -> MemoryItem -> Semantic Profile` 组织行为证据，候选记忆只有在明确反馈或跨 episode 重复后才晋升。
+- 结果学习：Outcome Curator 归因编辑差异，评分与旅行完成接口负责回写 episode outcome；未经结果验证的路线经验不会直接成为高置信长期经验。
+- 记忆可视化：独立 Memory Center 展示画像摘要、记忆状态、支持证据和变化时间线，并支持确认、修正、停用与恢复。
+- 前端画报风：首页、Plan Preview、结果页与记忆中心采用 Editorial Luxury & Glassmorphism 风格，使用电影感背景、暖玻璃卡片、深苔绿/燕麦白/陶土色调。
 
 ## 技术栈
 
@@ -94,6 +96,31 @@ flowchart TD
 
 这条链路的关键点是：LLM 不直接“一步到位”写最终行程，而是先收集证据，再做路线语义决策，然后由确定性排程器落时间线，最后用质量节点检查和修复。
 
+## 长期记忆闭环
+
+```mermaid
+flowchart LR
+    A[请求 / 编辑 / 反馈 / 完成] --> B[MemoryEvent]
+    B --> C[MemoryEpisode]
+    C --> D[候选 MemoryItem]
+    D -->|明确反馈一次| E[Active]
+    D -->|跨两个 Episode 重复| E
+    E --> F[Semantic Profile]
+    E --> G[Memory Curator]
+    H[用户修正 / 停用 / 恢复] --> B
+    H --> F
+```
+
+记忆条目采用 `candidate -> active -> suppressed / expired` 生命周期：
+
+- 普通请求和系统推断默认只形成候选，不会立即污染长期画像。
+- 明确反馈一次，或相同偏好跨两个独立 episode 重复，才允许晋升为 active。
+- 编辑差异由 Outcome Curator 归因；评分与 completion 由结果回写链路处理。路线经验只有在真实完成且评分不低于 4 分时才直接作为已验证经验生效。
+- Semantic Profile 是 active 记忆的派生摘要，并保留 `supporting_episode_ids`，不允许脱离证据直接编辑。
+- 结果页可进入 `/memory`，查看“系统记住了什么、为什么记住”，并主动确认、修正、停用或恢复。
+
+记忆管理 API 包括 `GET /api/trip/memories/overview`、`GET /api/trip/memories`、`GET /api/trip/memories/{memory_id}`，以及 `confirm / correct / restore / DELETE` 操作。
+
 ## 工具注册
 
 统一入口位于 `backend/app/agents/tools/__init__.py`：
@@ -130,6 +157,18 @@ CAPABILITY_TOOLS = {
 ```
 
 结果页延续同一套画报风格：左侧为半透明导航，中间展示预算、天气、风险和每日时间线，右侧结合地图与景点/餐饮/酒店证据展示。
+
+记忆中心示意：
+
+```text
+┌ 我的旅行记忆 ─────────────────────────────────────┐
+│ 画像摘要       已记住 12   待确认 3   旅行经验 2   │
+├──────────────────────┬───────────────────────────┤
+│ 必须遵守 / 我的偏好   │ 为什么会记住？             │
+│ 旅行经验 / 已停用     │ 北京行程 · 明确反馈         │
+│ [确认][修正][停用]    │ 变化时间线 · 支持证据       │
+└──────────────────────┴───────────────────────────┘
+```
 
 ## 配置
 
@@ -201,15 +240,19 @@ npm run dev
 ## 常用验证
 
 ```bash
-pytest -q backend/test_phase1_info_gathering.py
-pytest -q backend/test_multi_agent_actor_remap.py
-pytest -q backend/test_phase3_transit_filtering.py
-cd frontend
-npm run build
+# 全量后端回归
+python -m pytest backend -q
+
+# 记忆生命周期、管理闭环与 Outcome Curator
+python -m pytest backend/test_memory_lifecycle.py backend/test_memory_management.py \
+  backend/test_outcome_curator.py backend/test_route_experience_outcomes.py -q
+
+# 前端类型检查与生产构建
+cd frontend && npm run build
 ```
 
 ## 关键文档
 
-- `docs/完整项目介绍.md`：完整项目背景、架构、Agent 分工、RAG、前端交互和工程亮点。
+- `docs/完整项目介绍.md`：完整项目背景、架构、Agent 分工、长期记忆闭环、前端交互和工程亮点。
 - `backend/visualize_workflow.py`：输出当前 LangGraph 工作流示意。
 - `backend/test_*.py`：后端关键回归测试。

@@ -27,6 +27,7 @@
           </a-menu-item>
           <a-menu-item key="weather" v-if="tripPlan.weather_info && tripPlan.weather_info.length">☼ 天气信息</a-menu-item>
           <a-menu-item key="agent-diagnostics" v-if="agentDiagnostics">♙ Agent 诊断</a-menu-item>
+          <a-menu-item key="memory-center">✦ 我的记忆</a-menu-item>
         </a-menu>
 
         <div class="nav-tip">
@@ -340,6 +341,167 @@
             </a-collapse-panel>
           </a-collapse>
         </section>
+        <section
+          v-if="currentPlanId && !editMode"
+          class="plan-feedback-section"
+          data-html2canvas-ignore="true"
+          aria-labelledby="plan-feedback-title"
+        >
+          <div class="feedback-serial" aria-hidden="true">VOICE<br />/ 01</div>
+          <div class="feedback-content">
+            <template v-if="feedbackSubmitted">
+              <span class="feedback-kicker">THANK YOU</span>
+              <h2 id="plan-feedback-title">你的反馈已经记下</h2>
+              <p>它会帮助下一次行程更贴近你的节奏与偏好。</p>
+            </template>
+            <template v-else>
+              <span class="feedback-kicker">YOUR TRIP, YOUR VOICE</span>
+              <h2 id="plan-feedback-title">这份行程适合你吗？</h2>
+              <p>选择你的感受；只有点击提交后，我们才会记录这次反馈。</p>
+
+              <div class="feedback-rating-group" aria-label="行程满意度">
+                <button
+                  v-for="option in feedbackRatingOptions"
+                  :key="option.value"
+                  type="button"
+                  class="feedback-rating-option"
+                  :class="{ active: feedbackRating === option.value }"
+                  :aria-pressed="feedbackRating === option.value"
+                  :disabled="feedbackSubmitting"
+                  @click="feedbackRating = option.value"
+                >
+                  <strong>{{ option.label }}</strong>
+                  <span>{{ option.caption }}</span>
+                </button>
+              </div>
+
+              <div class="feedback-reason-group" aria-label="可选反馈原因">
+                <span>想让下次更接近哪一种？</span>
+                <div>
+                  <button
+                    v-for="reason in feedbackReasons"
+                    :key="reason.key"
+                    type="button"
+                    class="feedback-reason-option"
+                    :class="{ active: selectedFeedbackReasons.includes(reason.key) }"
+                    :aria-pressed="selectedFeedbackReasons.includes(reason.key)"
+                    :disabled="feedbackSubmitting"
+                    @click="toggleFeedbackReason(reason.key)"
+                  >
+                    {{ reason.label }}
+                  </button>
+                </div>
+              </div>
+
+              <label class="feedback-note-label" for="plan-feedback-note">补充感受（可选）</label>
+              <a-textarea
+                id="plan-feedback-note"
+                v-model:value="feedbackNote"
+                class="feedback-note"
+                :maxlength="300"
+                :auto-size="{ minRows: 2, maxRows: 4 }"
+                :disabled="feedbackSubmitting"
+                placeholder="例如：下午的安排可以再松一点。"
+              />
+
+              <div class="feedback-action-row">
+                <small>{{ feedbackNote.length }}/300</small>
+                <a-button
+                  class="feedback-submit"
+                  :loading="feedbackSubmitting"
+                  @click="submitPlanFeedback"
+                >
+                  提交反馈
+                </a-button>
+              </div>
+            </template>
+          </div>
+        </section>
+        <section
+          v-if="currentPlanId && !editMode && isTripEnded"
+          class="trip-completion-section"
+          data-html2canvas-ignore="true"
+          aria-labelledby="trip-completion-title"
+        >
+          <template v-if="completionSubmitted">
+            <span class="completion-kicker">TRIP OUTCOME RECORDED</span>
+            <h2 id="trip-completion-title">真实旅行结果已经记下</h2>
+            <p>只有这类完成后的结果信号，才会影响路线经验的复用。</p>
+          </template>
+          <template v-else>
+            <div class="completion-heading">
+              <div>
+                <span class="completion-kicker">AFTER THE JOURNEY</span>
+                <h2 id="trip-completion-title">这次旅行实际成行了吗？</h2>
+              </div>
+              <span>行程结束后的真实结果</span>
+            </div>
+
+            <div class="completion-status-group" aria-label="旅行完成状态">
+              <button
+                type="button"
+                :class="{ active: completionStatus === true }"
+                :aria-pressed="completionStatus === true"
+                :disabled="completionSubmitting"
+                @click="completionStatus = true"
+              >
+                已完成
+              </button>
+              <button
+                type="button"
+                :class="{ active: completionStatus === false }"
+                :aria-pressed="completionStatus === false"
+                :disabled="completionSubmitting"
+                @click="completionStatus = false; completionRating = null"
+              >
+                未成行
+              </button>
+            </div>
+
+            <div v-if="completionStatus === true" class="completion-rating-block">
+              <span>实际体验如何？</span>
+              <div class="feedback-rating-group" aria-label="实际旅行体验评分">
+                <button
+                  v-for="option in feedbackRatingOptions"
+                  :key="`completion-${option.value}`"
+                  type="button"
+                  class="feedback-rating-option"
+                  :class="{ active: completionRating === option.value }"
+                  :aria-pressed="completionRating === option.value"
+                  :disabled="completionSubmitting"
+                  @click="completionRating = option.value"
+                >
+                  <strong>{{ option.label }}</strong>
+                  <span>{{ option.caption }}</span>
+                </button>
+              </div>
+            </div>
+
+            <label class="completion-note-label" for="trip-completion-note">
+              {{ completionStatus === false ? '未成行原因（可选）' : '实际感受（可选）' }}
+            </label>
+            <a-textarea
+              id="trip-completion-note"
+              v-model:value="completionFeedback"
+              class="completion-note"
+              :maxlength="300"
+              :auto-size="{ minRows: 2, maxRows: 4 }"
+              :disabled="completionSubmitting"
+              :placeholder="completionStatus === false ? '例如：临时取消或日期发生变化。' : '例如：第二天的路线很顺，步行量也合适。'"
+            />
+
+            <div class="completion-action-row">
+              <small>{{ completionFeedback.length }}/300</small>
+              <a-button
+                class="completion-submit"
+                :loading="completionSubmitting"
+                @click="submitTripCompletionResult"
+              >
+                提交结果
+              </a-button>
+            </div>
+          </template>
+        </section>
       </section>
     </div>
 
@@ -365,7 +527,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { DownOutlined } from '@ant-design/icons-vue'
 import AMapLoader from '@amap/amap-jsapi-loader'
-import { API_BASE_URL, getTripPlan, planMapRoute, updateTripPlan } from '@/services/api'
+import { API_BASE_URL, getTripPlan, planMapRoute, submitTripCompletion, submitTripFeedback, updateTripPlan } from '@/services/api'
 import type { AgentDiagnostics, TripPlan, TimelineItem } from '@/types'
 
 const TRIP_PLAN_STORAGE_KEY = 'tripPlan'
@@ -384,9 +546,39 @@ const placeholderImages = new Map<string, string>()
 const activeSection = ref('overview')
 const activeDays = ref<number[]>([0])
 const activeTimelineDayIndex = ref(0)
+const feedbackRating = ref<number | null>(null)
+const selectedFeedbackReasons = ref<string[]>([])
+const feedbackNote = ref('')
+const feedbackSubmitting = ref(false)
+const feedbackSubmitted = ref(false)
+const completionStatus = ref<boolean | null>(null)
+const completionRating = ref<number | null>(null)
+const completionFeedback = ref('')
+const completionSubmitting = ref(false)
+const completionSubmitted = ref(false)
 let map: any = null
 
+const feedbackRatingOptions = [
+  { value: 1, label: '不太合适', caption: '需要明显调整' },
+  { value: 3, label: '还可以', caption: '有优化空间' },
+  { value: 5, label: '很合适', caption: '符合这次期待' }
+]
+
+const feedbackReasons = [
+  { key: 'less_walking', label: '少走路', feedback: '以后请少走路，减少步行与转场。' },
+  { key: 'relaxed_pace', label: '节奏轻松', feedback: '以后不要太赶，行程轻松一些。' },
+  { key: 'budget', label: '预算优先', feedback: '以后更重视预算和性价比。' },
+  { key: 'transit', label: '交通方便', feedback: '住宿和活动希望交通方便、靠近地铁。' },
+  { key: 'family', label: '亲子友好', feedback: '以后优先安排亲子友好的行程。' }
+]
+
 const tripDayCount = computed(() => tripPlan.value?.days.length || 0)
+const isTripEnded = computed(() => {
+  const endDate = tripPlan.value?.end_date
+  if (!endDate) return false
+  const endTime = new Date(`${endDate}T23:59:59`).getTime()
+  return Number.isFinite(endTime) && Date.now() > endTime
+})
 const firstDay = computed(() => tripPlan.value?.days[0] || null)
 const activeTimelineDay = computed(() => {
   if (!tripPlan.value?.days.length) return null
@@ -473,6 +665,87 @@ const resolvePlanId = (): string | null => {
   return queryPlanId || sessionStorage.getItem(TRIP_PLAN_ID_STORAGE_KEY)
 }
 
+const feedbackStorageKey = (planId: string) => `tripPlanFeedback:${planId}`
+
+const toggleFeedbackReason = (reasonKey: string) => {
+  selectedFeedbackReasons.value = selectedFeedbackReasons.value.includes(reasonKey)
+    ? selectedFeedbackReasons.value.filter(key => key !== reasonKey)
+    : [...selectedFeedbackReasons.value, reasonKey]
+}
+
+const buildFeedbackText = (): string => {
+  const selectedReasonTexts = feedbackReasons
+    .filter(reason => selectedFeedbackReasons.value.includes(reason.key))
+    .map(reason => reason.feedback)
+  const ratingOption = feedbackRatingOptions.find(option => option.value === feedbackRating.value)
+  const supplementalText = feedbackNote.value.trim()
+
+  return [
+    `我对本次行程的评价是：${ratingOption?.label || '已评价'}。`,
+    ...selectedReasonTexts,
+    supplementalText
+  ].filter(Boolean).join(' ')
+}
+
+const submitPlanFeedback = async () => {
+  if (!currentPlanId.value) return
+  if (feedbackRating.value === null) {
+    message.warning('请先选择这份行程是否适合你')
+    return
+  }
+
+  feedbackSubmitting.value = true
+  try {
+    const response = await submitTripFeedback(currentPlanId.value, {
+      feedback: buildFeedbackText(),
+      rating: feedbackRating.value
+    })
+    if (!response.success) {
+      throw new Error(response.message || '提交行程反馈失败')
+    }
+    feedbackSubmitted.value = true
+    sessionStorage.setItem(feedbackStorageKey(currentPlanId.value), 'submitted')
+    message.success(response.message || '反馈已记录')
+  } catch (error: any) {
+    message.error(error.message || '提交行程反馈失败，请稍后重试')
+  } finally {
+    feedbackSubmitting.value = false
+  }
+}
+
+const completionStorageKey = (planId: string) => `tripCompletion:${planId}`
+
+const submitTripCompletionResult = async () => {
+  if (!currentPlanId.value) return
+  if (completionStatus.value === null) {
+    message.warning('请先选择这次旅行是否实际成行')
+    return
+  }
+  if (completionStatus.value && completionRating.value === null) {
+    message.warning('请为实际旅行体验选择评分')
+    return
+  }
+
+  completionSubmitting.value = true
+  try {
+    const response = await submitTripCompletion(currentPlanId.value, {
+      completed: completionStatus.value,
+      rating: completionStatus.value ? completionRating.value || undefined : undefined,
+      feedback: completionFeedback.value.trim() || undefined
+    })
+    if (!response.success) {
+      throw new Error(response.message || '提交真实旅行结果失败')
+    }
+    completionSubmitted.value = true
+    sessionStorage.setItem(completionStorageKey(currentPlanId.value), 'submitted')
+    message.success(response.message || '旅行结果已记录')
+  } catch (error: any) {
+    message.error(error.message || '提交真实旅行结果失败，请稍后重试')
+  } finally {
+    completionSubmitting.value = false
+  }
+}
+
 const rebuildMap = () => {
   if (map) {
     map.destroy()
@@ -538,6 +811,8 @@ const loadPersistedTripPlan = async () => {
 
   if (planId) {
     currentPlanId.value = planId
+    feedbackSubmitted.value = sessionStorage.getItem(feedbackStorageKey(planId)) === 'submitted'
+    completionSubmitted.value = sessionStorage.getItem(completionStorageKey(planId)) === 'submitted'
     try {
       const response = await getTripPlan(planId)
       if (response.success && response.data) {
@@ -578,6 +853,10 @@ const goBack = () => {
 }
 
 const scrollToSection = ({ key }: { key: string }) => {
+  if (key === 'memory-center') {
+    void router.push('/memory')
+    return
+  }
   activeSection.value = key
   const element = document.getElementById(key)
   if (element) {

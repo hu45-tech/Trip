@@ -39,8 +39,16 @@ def _request(**overrides):
     return TripRequest(**data)
 
 
-def _candidate(memory_id: str, content: str, *, memory_type: str = "habit", source: str = "edit", weight: float = 0.9):
-    return {
+def _candidate(
+    memory_id: str,
+    content: str,
+    *,
+    memory_type: str = "habit",
+    source: str = "edit",
+    weight: float = 0.9,
+    **extra,
+):
+    payload = {
         "memory_id": memory_id,
         "memory_type": memory_type,
         "content": content,
@@ -50,6 +58,8 @@ def _candidate(memory_id: str, content: str, *, memory_type: str = "habit", sour
         "created_at": "2026-01-01T00:00:00",
         "source_trip_plan_id": "trip-1",
     }
+    payload.update(extra)
+    return payload
 
 
 class MemoryCuratorAgentTests(unittest.TestCase):
@@ -126,6 +136,40 @@ class MemoryCuratorAgentTests(unittest.TestCase):
         self.assertEqual(result.selected_memories[0]["memory_id"], "single_request")
         self.assertLess(result.selected_memories[0]["adjusted_weight"], 0.9)
         self.assertEqual(result.suppressed_memories, [])
+
+    def test_curator_outputs_hard_soft_and_contextual_memory_layers(self):
+        with patch(
+            "app.services.memory_curator_agent.get_settings",
+            return_value=SimpleNamespace(memory_curator_use_llm=False, llm_api_key="", memory_curator_min_weight=0.15),
+        ):
+            result = curate_memory_context(
+                request=_request(max_attractions_per_day=3),
+                memory_candidates=[
+                    _candidate(
+                        "avoid_stairs",
+                        "Must avoid stairs because wheelchair access is required.",
+                        memory_type="constraint",
+                        source="feedback",
+                        explicit_feedback=True,
+                    ),
+                    _candidate("relaxed", "User prefers a relaxed pace with fewer transfers."),
+                    _candidate(
+                        "beijing_edit",
+                        "In Beijing weekend trips, the user removes late commercial stops.",
+                        source="edit",
+                        scope={"city": "Beijing", "party_size": 2},
+                        supporting_episode_ids=["episode-1", "episode-2"],
+                    ),
+                ],
+            )
+
+        self.assertIn("daily_attractions<=3", result.hard_constraints)
+        self.assertIn("Must avoid stairs because wheelchair access is required.", result.hard_constraints)
+        self.assertIn("User prefers a relaxed pace with fewer transfers.", result.soft_preferences)
+        experience = next(item for item in result.contextual_experiences if item["memory_id"] == "beijing_edit")
+        self.assertEqual({"city": "Beijing", "party_size": 2}, experience["scope"])
+        self.assertEqual(["episode-1", "episode-2"], experience["supporting_episode_ids"])
+        self.assertEqual("low", experience["priority"])
 
     def test_bad_llm_falls_back_to_rule_curator(self):
         with (

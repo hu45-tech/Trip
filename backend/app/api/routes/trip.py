@@ -1,4 +1,4 @@
-﻿"""旅行规划 API 路由"""
+"""旅行规划 API 路由"""
 
 import asyncio
 import json
@@ -6,7 +6,7 @@ from datetime import date
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -14,9 +14,16 @@ from ...graph.trip_planner import get_trip_planner_agent
 from ...config import get_settings
 from ...db.session import SessionLocal, get_db
 from ...models.schemas import (
+    MemoryCorrectionRequest,
+    MemoryDetailResponse,
+    MemoryListResponse,
+    MemoryOperationResponse,
+    MemoryOverviewResponse,
     PlanPreviewRequest,
     PlanPreviewResponse,
+    TripCompletionRequest,
     TripPlan,
+    TripPlanFeedbackRequest,
     TripPlanResponse,
     TripPlanUpdateRequest,
     TripRequest,
@@ -30,14 +37,33 @@ from ...repositories.trip_repository import (
 from ...services.scheduler_service import ScheduleConfig, schedule_day_plan
 from ...services.memory_service import (
     collect_memory_candidates,
+    extract_memories_from_feedback,
     extract_memories_from_plan_preview,
-    extract_memories_from_edit,
+
     extract_memories_from_request,
     persist_memories,
+    record_edit_memory_events,
+    record_episode_edit_outcome,
+    record_feedback_memory_event,
+    record_generation_memory_events,
+    record_trip_completion_outcome,
+    suppress_memory_and_rebuild_profile,
     update_user_profile_from_memories,
 )
+from ...services.memory_management_service import (
+    confirm_user_memory,
+    correct_user_memory,
+    get_memory_overview,
+    get_user_memory_detail,
+    list_user_memory_views,
+    restore_user_memory,
+)
+from ...services.outcome_curator_service import curate_edit_outcome
 from ...services.plan_preview_service import generate_plan_draft
-from ...services.route_experience_service import extract_route_experience_memories
+from ...services.route_experience_service import (
+    extract_completed_route_experience_memories,
+    extract_route_experience_memories,
+)
 
 router = APIRouter(prefix="/trip", tags=["旅行规划"])
 settings = get_settings()
@@ -88,9 +114,9 @@ def _persist_generation_memories_task(
     request_payload: dict[str, object],
     source_trip_plan_id: UUID,
     plan_payload: dict[str, object] | None = None,
+    episode_id: UUID | None = None,
 ) -> None:
-    """Persist slow embedding-backed memories after the plan response is sent."""
-
+    """Persist evidence and promote only eligible memories after the response is sent."""
     db = SessionLocal()
     try:
         request = TripRequest.model_validate(request_payload)
@@ -98,18 +124,11 @@ def _persist_generation_memories_task(
             extract_memories_from_request(request),
             limit=MAX_GENERATION_REQUEST_MEMORIES,
         )
-        if settings.rag_debug:
-            _rag_debug_log(f"request_memories_count={len(request_memories)}")
-            for index, memory in enumerate(request_memories, start=1):
-                signal = str(memory.metadata.get("signal", "-"))
-                _rag_debug_log(
-                    f"request_memory[{index}] type={memory.memory_type} signal={signal} content={memory.content}"
-                )
-
         persisted_request_memories = persist_memories(
             db,
             memories=request_memories,
             source_trip_plan_id=source_trip_plan_id,
+            episode_id=episode_id,
         )
         _rag_debug_log(f"persisted_request_memories={len(persisted_request_memories)}")
 
@@ -125,6 +144,7 @@ def _persist_generation_memories_task(
             db,
             memories=plan_preview_memories,
             source_trip_plan_id=source_trip_plan_id,
+            episode_id=episode_id,
         )
         _rag_debug_log(f"persisted_plan_preview_memories={len(persisted_plan_preview_memories)}")
 
@@ -132,6 +152,7 @@ def _persist_generation_memories_task(
             db,
             memories=[*request_memories, *plan_preview_memories],
             source_trip_plan_id=source_trip_plan_id,
+            stored_memories=[*persisted_request_memories, *persisted_plan_preview_memories],
         )
         _rag_debug_log(f"profile_updated={bool(profile_item)}")
 
@@ -148,6 +169,7 @@ def _persist_generation_memories_task(
                 db,
                 memories=route_experience_memories,
                 source_trip_plan_id=source_trip_plan_id,
+                episode_id=episode_id,
             )
             _rag_debug_log(f"persisted_route_experience_memories={len(persisted_route_experience_memories)}")
         db.commit()
@@ -159,7 +181,6 @@ def _persist_generation_memories_task(
         traceback.print_exc()
     finally:
         db.close()
-
 
 @router.post(
     "/plan/preview",
@@ -245,11 +266,18 @@ async def plan_trip(
             source="generated",
             plan_payload=plan_payload,
         )
+        episode = record_generation_memory_events(
+            db,
+            trip_plan_id=trip_record.id,
+            request=request,
+            plan_version=1,
+        )
         background_tasks.add_task(
             _persist_generation_memories_task,
             request_payload,
             trip_record.id,
             plan_payload,
+            episode.id,
         )
         db.commit()
 
@@ -349,11 +377,18 @@ async def plan_trip_stream(
                 source="generated",
                 plan_payload=plan_payload,
             )
+            episode = record_generation_memory_events(
+                db,
+                trip_plan_id=trip_record.id,
+                request=request,
+                plan_version=1,
+            )
             background_tasks.add_task(
                 _persist_generation_memories_task,
                 request_payload,
                 trip_record.id,
                 plan_payload,
+                episode.id,
             )
             db.commit()
 
@@ -486,7 +521,7 @@ async def update_trip(plan_id: UUID, request: TripPlanUpdateRequest, db: Session
         if existing_diagnostics is not None:
             updated_payload["agent_diagnostics"] = existing_diagnostics
 
-        save_new_trip_plan_version(
+        saved_version = save_new_trip_plan_version(
             db,
             trip_plan_id=plan_id,
             new_plan_payload=updated_payload,
@@ -494,24 +529,52 @@ async def update_trip(plan_id: UUID, request: TripPlanUpdateRequest, db: Session
             note=request.note,
             status="edited",
         )
-        edit_memories = extract_memories_from_edit(previous_plan, request.data, note=request.note)
-        if settings.rag_debug:
-            _rag_debug_log(f"edit_memories_count={len(edit_memories)}")
-            for index, memory in enumerate(edit_memories, start=1):
-                signal = str(memory.metadata.get("signal", "-"))
-                _rag_debug_log(
-                    f"edit_memory[{index}] type={memory.memory_type} signal={signal} content={memory.content}"
-                )
-        persisted_edit_memories = persist_memories(
+        trip_request = TripRequest.model_validate(request_payload)
+        episode = record_edit_memory_events(
             db,
-            memories=edit_memories,
-            source_trip_plan_id=plan_id,
+            trip_plan_id=plan_id,
+            request=trip_request,
+            plan_version=saved_version.version_no,
+            note=request.note,
         )
-        _rag_debug_log(f"persisted_edit_memories={len(persisted_edit_memories)}")
+        applied_plan = TripPlan(**updated_payload)
+        outcome_result = curate_edit_outcome(
+            request=trip_request,
+            previous_plan=previous_plan,
+            user_edit_intent=request.data,
+            applied_plan=applied_plan,
+            note=request.note,
+        )
+        record_episode_edit_outcome(
+            db,
+            trip_plan_id=plan_id,
+            previous_plan=previous_plan,
+            updated_plan=request.data,
+            plan_version=saved_version.version_no,
+            note=request.note,
+            outcome_projection=outcome_result.to_outcome_projection(),
+        )
+        outcome_memories = outcome_result.memory_drafts
+        if settings.rag_debug:
+            _rag_debug_log(f"outcome_memories_count={len(outcome_memories)}")
+            for index, memory in enumerate(outcome_memories, start=1):
+                signal = str(memory.metadata.get("signal", "-"))
+                attribution = str(memory.metadata.get("attribution", "-"))
+                _rag_debug_log(
+                    f"outcome_memory[{index}] type={memory.memory_type} signal={signal} attribution={attribution} content={memory.content}"
+                )
+        persisted_outcome_memories = persist_memories(
+            db,
+            memories=outcome_memories,
+            source_trip_plan_id=plan_id,
+            episode_id=episode.id,
+        )
+        _rag_debug_log(f"persisted_outcome_memories={len(persisted_outcome_memories)}")
         profile_item = update_user_profile_from_memories(
             db,
-            memories=edit_memories,
+            memories=outcome_memories,
             source_trip_plan_id=plan_id,
+            stored_memories=persisted_outcome_memories,
         )
         _rag_debug_log(f"profile_updated={bool(profile_item)}")
         db.commit()
@@ -529,3 +592,288 @@ async def update_trip(plan_id: UUID, request: TripPlanUpdateRequest, db: Session
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"保存旅行计划失败: {str(e)}")
+
+
+@router.post(
+    "/plans/{plan_id}/feedback",
+    response_model=MemoryOperationResponse,
+    summary="记录行程反馈",
+    description="记录用户明确反馈，并在满足晋升规则时更新长期偏好。",
+)
+async def submit_trip_feedback(
+    plan_id: UUID,
+    request: TripPlanFeedbackRequest,
+    db: Session = Depends(get_db),
+):
+    trip_record = get_trip_plan(db, plan_id)
+    if trip_record is None:
+        raise HTTPException(status_code=404, detail="旅行计划不存在")
+
+    try:
+        episode = record_feedback_memory_event(
+            db,
+            trip_plan_id=plan_id,
+            feedback=request.feedback,
+            rating=request.rating,
+            source="plan_acceptance",
+        )
+        feedback_memories = extract_memories_from_feedback(request.feedback, rating=request.rating)
+        persisted_feedback_memories = persist_memories(
+            db,
+            memories=feedback_memories,
+            source_trip_plan_id=plan_id,
+            episode_id=episode.id,
+        )
+        profile_item = update_user_profile_from_memories(
+            db,
+            memories=feedback_memories,
+            source_trip_plan_id=plan_id,
+            stored_memories=persisted_feedback_memories,
+        )
+        db.commit()
+        return MemoryOperationResponse(
+            success=True,
+            message="反馈已记录" if profile_item is None else "反馈已记录，相关偏好已更新",
+            lifecycle_status="active" if profile_item is not None else "candidate",
+        )
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"记录行程反馈失败: {exc}")
+
+
+@router.post(
+    "/plans/{plan_id}/completion",
+    response_model=MemoryOperationResponse,
+    summary="记录真实旅行结果",
+    description="仅在用户确认实际完成后，将最终保存路线晋升为可复用路线经验。",
+)
+async def submit_trip_completion(
+    plan_id: UUID,
+    request: TripCompletionRequest,
+    db: Session = Depends(get_db),
+):
+    trip_record = get_trip_plan(db, plan_id)
+    if trip_record is None:
+        raise HTTPException(status_code=404, detail="旅行计划不存在")
+    if request.completed and request.rating is None:
+        raise HTTPException(status_code=400, detail="确认已完成旅行时必须提供体验评分")
+
+    try:
+        request_payload = trip_record.request_payload if isinstance(trip_record.request_payload, dict) else {}
+        plan_payload = trip_record.current_plan_payload if isinstance(trip_record.current_plan_payload, dict) else {}
+        trip_request = TripRequest.model_validate(request_payload)
+        route_memories = []
+        if request.completed and request.rating is not None and request.rating >= 3:
+            route_memories = extract_completed_route_experience_memories(
+                trip_request,
+                plan_payload,
+                rating=request.rating,
+                feedback=request.feedback,
+                limit=MAX_GENERATION_ROUTE_EXPERIENCE_MEMORIES,
+            )
+        _, stored_route_memories = record_trip_completion_outcome(
+            db,
+            trip_plan_id=plan_id,
+            completed=request.completed,
+            rating=request.rating,
+            feedback=request.feedback,
+            route_memories=route_memories,
+        )
+        trip_record.status = "completed" if request.completed else "not_completed"
+        db.commit()
+
+        positive_completion = request.completed and request.rating is not None and request.rating >= 4
+        negative_completion = not request.completed or (request.rating is not None and request.rating <= 2)
+        lifecycle_status = "active" if positive_completion else "suppressed" if negative_completion else "candidate"
+        if positive_completion:
+            message = "旅行结果已记录，最终路线已沉淀为可复用经验"
+        elif negative_completion:
+            message = "旅行结果已记录，相关路线不会作为正向经验复用"
+        else:
+            message = "旅行结果已记录，路线经验暂保留为候选"
+        return MemoryOperationResponse(
+            success=True,
+            message=message,
+            memory_id=str(stored_route_memories[0].id) if stored_route_memories else None,
+            lifecycle_status=lifecycle_status,
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"记录旅行结果失败: {exc}")
+
+
+@router.get(
+    "/memories/overview",
+    response_model=MemoryOverviewResponse,
+    summary="获取记忆概览",
+)
+async def memory_overview(db: Session = Depends(get_db)):
+    return MemoryOverviewResponse(data=get_memory_overview(db))
+
+
+@router.get(
+    "/memories",
+    response_model=MemoryListResponse,
+    summary="查看可管理的用户记忆",
+)
+async def list_memories(
+    status: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    status_map = {
+        "candidate": ["candidate"],
+        "active": ["active"],
+        "suppressed": ["suppressed"],
+        "expired": ["expired"],
+    }
+    category_map = {
+        "hard_constraint": ["constraint"],
+        "soft_preference": ["preference", "dislike", "habit", "summary"],
+        "contextual_experience": ["route_experience"],
+    }
+    if status is not None and status not in status_map:
+        raise HTTPException(status_code=400, detail="未知的记忆状态筛选")
+    if category is not None and category not in category_map:
+        raise HTTPException(status_code=400, detail="未知的记忆分类筛选")
+    items, total = list_user_memory_views(
+        db,
+        limit=limit,
+        offset=offset,
+        memory_types=category_map.get(category),
+        lifecycle_statuses=status_map.get(status),
+    )
+    return MemoryListResponse(total=total, items=items)
+
+
+@router.get(
+    "/memories/{memory_id}",
+    response_model=MemoryDetailResponse,
+    summary="查看记忆证据详情",
+)
+async def get_memory_detail(memory_id: UUID, db: Session = Depends(get_db)):
+    detail = get_user_memory_detail(db, memory_item_id=memory_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="记忆不存在")
+    return MemoryDetailResponse(data=detail)
+
+
+@router.post(
+    "/memories/{memory_id}/confirm",
+    response_model=MemoryOperationResponse,
+    summary="确认一条记忆",
+)
+async def confirm_memory(memory_id: UUID, db: Session = Depends(get_db)):
+    try:
+        memory_item = confirm_user_memory(db, memory_item_id=memory_id)
+        db.commit()
+        return MemoryOperationResponse(
+            success=True,
+            message="已确认，后续规划会使用这条记忆",
+            memory_id=str(memory_item.id),
+            lifecycle_status=memory_item.lifecycle_status,
+        )
+    except LookupError as exc:
+        db.rollback()
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"确认记忆失败: {exc}")
+
+
+@router.post(
+    "/memories/{memory_id}/correct",
+    response_model=MemoryOperationResponse,
+    summary="修正一条记忆",
+)
+async def correct_memory(
+    memory_id: UUID,
+    request: MemoryCorrectionRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        memory_item = correct_user_memory(
+            db,
+            memory_item_id=memory_id,
+            content=request.content,
+            scope=request.scope,
+        )
+        db.commit()
+        return MemoryOperationResponse(
+            success=True,
+            message="修正已保存，旧记忆已停用",
+            memory_id=str(memory_item.id),
+            lifecycle_status=memory_item.lifecycle_status,
+        )
+    except LookupError as exc:
+        db.rollback()
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"修正记忆失败: {exc}")
+
+
+@router.post(
+    "/memories/{memory_id}/restore",
+    response_model=MemoryOperationResponse,
+    summary="恢复一条已停用记忆",
+)
+async def restore_memory(memory_id: UUID, db: Session = Depends(get_db)):
+    try:
+        memory_item = restore_user_memory(db, memory_item_id=memory_id)
+        db.commit()
+        return MemoryOperationResponse(
+            success=True,
+            message="记忆已恢复并重新生效",
+            memory_id=str(memory_item.id),
+            lifecycle_status=memory_item.lifecycle_status,
+        )
+    except LookupError as exc:
+        db.rollback()
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"恢复记忆失败: {exc}")
+
+
+@router.delete(
+    "/memories/{memory_id}",
+    response_model=MemoryOperationResponse,
+    summary="删除一条记忆",
+    description="软删除记忆并记录删除事件，随后重建派生用户画像。",
+)
+async def delete_memory(memory_id: UUID, db: Session = Depends(get_db)):
+    try:
+        memory_item = suppress_memory_and_rebuild_profile(db, memory_item_id=memory_id)
+        if memory_item is None:
+            raise HTTPException(status_code=404, detail="记忆不存在")
+        db.commit()
+        return MemoryOperationResponse(
+            success=True,
+            message="记忆已删除，不会再参与后续规划",
+            memory_id=str(memory_item.id),
+            lifecycle_status=memory_item.lifecycle_status,
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"删除记忆失败: {exc}")

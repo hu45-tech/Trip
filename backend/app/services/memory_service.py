@@ -1,26 +1,37 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import hashlib
 import math
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..db.models import MemoryItem
+from ..db.models import MemoryEpisode, MemoryItem
 from ..models.schemas import Attraction, PlanDraft, TripPlan, TripRequest
 from ..repositories.memory_repository import (
+    MEMORY_ACTIVE,
+    MEMORY_CANDIDATE,
+    MEMORY_EXPIRED,
+    MEMORY_SUPPRESSED,
+    create_memory_event,
     create_memory_item,
-    get_latest_memory_by_signal,
+    expire_stale_memory_candidates,
+    get_memory_item,
+    get_or_create_memory_episode,
     get_latest_route_experience_by_card_id,
+    list_memory_items_by_signal,
+    list_memory_items_by_trip_plan,
     list_recent_memories,
     mark_memories_used,
     search_memories_by_embedding,
+    suppress_memory_item,
+    update_memory_episode_outcome,
     update_memory_item,
     upsert_memory_embedding,
 )
@@ -31,7 +42,8 @@ PROFILE_MEMORY_TYPE = "profile"
 PROFILE_SIGNAL = "global_user_profile_v1"
 PROFILE_SCHEMA_VERSION = 1
 DEFAULT_EMBEDDING_DIMENSIONS = 1024
-
+CANDIDATE_MEMORY_TTL_DAYS = 90
+ROUTE_EXPERIENCE_CANDIDATE_TTL_DAYS = 14
 
 @dataclass
 class MemoryDraft:
@@ -39,6 +51,357 @@ class MemoryDraft:
     content: str
     metadata: dict[str, Any]
     weight: float = 1.0
+
+
+def build_memory_episode_scenario(request: TripRequest) -> dict[str, Any]:
+    """Store only the planning context needed to interpret a future behavior signal."""
+    return {
+        "city": request.city,
+        "travel_days": request.travel_days,
+        "party_size": request.party_size,
+        "transportation": request.transportation,
+        "accommodation": request.accommodation,
+        "preferences": list(request.preferences),
+        "max_budget": request.max_budget,
+        "budget_per_day": request.budget_per_day,
+        "max_attractions_per_day": request.max_attractions_per_day,
+        "daily_start_time": request.daily_start_time,
+        "daily_end_time": request.daily_end_time,
+    }
+
+
+def record_generation_memory_events(
+    db: Session,
+    *,
+    trip_plan_id: uuid.UUID,
+    request: TripRequest,
+    plan_version: int = 1,
+) -> MemoryEpisode:
+    """Create the traceable episode and first-party events for a saved plan."""
+    episode = get_or_create_memory_episode(
+        db,
+        trip_plan_id=trip_plan_id,
+        scenario=build_memory_episode_scenario(request),
+    )
+    create_memory_event(
+        db,
+        episode_id=episode.id,
+        trip_plan_id=trip_plan_id,
+        event_type="request_submitted",
+        source="request",
+        payload={"request": request.model_dump()},
+        dedupe_key=f"{trip_plan_id}:request_submitted",
+    )
+    create_memory_event(
+        db,
+        episode_id=episode.id,
+        trip_plan_id=trip_plan_id,
+        event_type="plan_saved",
+        source="generated",
+        payload={"plan_version": plan_version},
+        dedupe_key=f"{trip_plan_id}:plan_saved:{plan_version}",
+    )
+    for index, feedback in enumerate(_request_feedback_items(request)):
+        record_feedback_memory_event(
+            db,
+            trip_plan_id=trip_plan_id,
+            feedback=feedback,
+            source="plan_preview",
+            dedupe_suffix=f"generation:{index}",
+        )
+    return episode
+
+
+def record_edit_memory_events(
+    db: Session,
+    *,
+    trip_plan_id: uuid.UUID,
+    request: TripRequest,
+    plan_version: int,
+    note: str | None,
+) -> MemoryEpisode:
+    """Record a user edit and the resulting saved plan version in the same episode."""
+    episode = get_or_create_memory_episode(
+        db,
+        trip_plan_id=trip_plan_id,
+        scenario=build_memory_episode_scenario(request),
+    )
+    create_memory_event(
+        db,
+        episode_id=episode.id,
+        trip_plan_id=trip_plan_id,
+        event_type="plan_edited",
+        source="edit",
+        payload={"note": note or "", "plan_version": plan_version},
+    )
+    create_memory_event(
+        db,
+        episode_id=episode.id,
+        trip_plan_id=trip_plan_id,
+        event_type="plan_saved",
+        source="user_edit",
+        payload={"plan_version": plan_version},
+        dedupe_key=f"{trip_plan_id}:plan_saved:{plan_version}",
+    )
+    return episode
+
+
+def record_episode_edit_outcome(
+    db: Session,
+    *,
+    trip_plan_id: uuid.UUID,
+    previous_plan: TripPlan,
+    updated_plan: TripPlan,
+    plan_version: int,
+    note: str | None,
+    outcome_projection: dict[str, Any] | None = None,
+) -> MemoryEpisode:
+    """Write the latest editable plan result and its curated interpretation to one episode."""
+    episode = get_or_create_memory_episode(db, trip_plan_id=trip_plan_id)
+    outcome = _build_episode_edit_outcome(
+        previous_plan=previous_plan,
+        updated_plan=updated_plan,
+        plan_version=plan_version,
+        note=note,
+    )
+    if outcome_projection:
+        outcome["curation"] = outcome_projection
+    update_memory_episode_outcome(db, episode=episode, outcome=outcome)
+    create_memory_event(
+        db,
+        episode_id=episode.id,
+        trip_plan_id=trip_plan_id,
+        event_type="episode_outcome_recorded",
+        source="edit_outcome",
+        payload={
+            "plan_version": plan_version,
+            "change_kind": outcome["change_kind"],
+            "attraction_delta": outcome["attractions"]["delta"],
+            "duration_delta_minutes": outcome["duration_minutes"]["delta"],
+            "signal_count": len((outcome_projection or {}).get("signals") or []),
+        },
+        dedupe_key=f"{trip_plan_id}:episode_outcome:{plan_version}",
+    )
+    return episode
+
+def _build_episode_edit_outcome(
+    *,
+    previous_plan: TripPlan,
+    updated_plan: TripPlan,
+    plan_version: int,
+    note: str | None,
+) -> dict[str, Any]:
+    previous_attractions = _plan_attraction_names(previous_plan)
+    updated_attractions = _plan_attraction_names(updated_plan)
+    previous_duration = _plan_duration_minutes(previous_plan)
+    updated_duration = _plan_duration_minutes(updated_plan)
+    added = [name for name in updated_attractions if name not in previous_attractions][:12]
+    removed = [name for name in previous_attractions if name not in updated_attractions][:12]
+    sequence_changed = previous_attractions != updated_attractions and not added and not removed
+    if added or removed:
+        change_kind = "structural_edit"
+    elif sequence_changed:
+        change_kind = "reordered"
+    elif previous_duration != updated_duration:
+        change_kind = "timing_adjusted"
+    else:
+        change_kind = "note_or_metadata_edit"
+
+    return {
+        "status": "latest_edit",
+        "plan_version": plan_version,
+        "change_kind": change_kind,
+        "attractions": {
+            "before": len(previous_attractions),
+            "after": len(updated_attractions),
+            "delta": len(updated_attractions) - len(previous_attractions),
+            "added": added,
+            "removed": removed,
+            "sequence_changed": sequence_changed,
+        },
+        "duration_minutes": {
+            "before": previous_duration,
+            "after": updated_duration,
+            "delta": updated_duration - previous_duration,
+        },
+        "day_count": {
+            "before": len(previous_plan.days),
+            "after": len(updated_plan.days),
+        },
+        "note": (note or "").strip()[:500],
+        "recorded_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def _plan_attraction_names(plan: TripPlan) -> list[str]:
+    return [
+        str(attraction.name).strip()
+        for day in plan.days
+        for attraction in day.attractions
+        if str(attraction.name).strip()
+    ]
+
+
+def _plan_duration_minutes(plan: TripPlan) -> int:
+    return sum(int(day.total_duration or 0) for day in plan.days)
+
+
+def record_feedback_memory_event(
+    db: Session,
+    *,
+    trip_plan_id: uuid.UUID,
+    feedback: str,
+    rating: int | None = None,
+    source: str = "feedback",
+    dedupe_suffix: str | None = None,
+) -> MemoryEpisode:
+    """Persist an explicit feedback event without treating it as a stable preference yet."""
+    normalized = feedback.strip()
+    if not normalized:
+        raise ValueError("反馈内容不能为空")
+    episode = get_or_create_memory_episode(db, trip_plan_id=trip_plan_id)
+    digest = hashlib.sha256(f"{normalized}|{rating or ''}".encode("utf-8")).hexdigest()[:16]
+    suffix = dedupe_suffix or digest
+    create_memory_event(
+        db,
+        episode_id=episode.id,
+        trip_plan_id=trip_plan_id,
+        event_type="feedback_submitted",
+        source=source,
+        polarity="positive" if rating and rating >= 4 else "negative" if rating and rating <= 2 else "neutral",
+        payload={"feedback": normalized, "rating": rating},
+        dedupe_key=f"{trip_plan_id}:feedback:{suffix}",
+    )
+    return episode
+
+
+def record_trip_completion_outcome(
+    db: Session,
+    *,
+    trip_plan_id: uuid.UUID,
+    completed: bool,
+    rating: int | None,
+    feedback: str | None,
+    route_memories: list[MemoryDraft] | None = None,
+) -> tuple[MemoryEpisode, list[MemoryItem]]:
+    """Record a real trip outcome and gate route-experience activation on it."""
+    episode = get_or_create_memory_episode(db, trip_plan_id=trip_plan_id)
+    normalized_feedback = str(feedback or "").strip()
+    positive_completion = completed and rating is not None and rating >= 4
+    negative_completion = not completed or (rating is not None and rating <= 2)
+
+    existing_route_memories = list_memory_items_by_trip_plan(
+        db,
+        trip_plan_id=trip_plan_id,
+        memory_types=["route_experience"],
+        lifecycle_statuses=[MEMORY_CANDIDATE, MEMORY_ACTIVE],
+    )
+    if negative_completion:
+        for memory_item in existing_route_memories:
+            suppress_memory_item(db, memory_item=memory_item)
+
+    stored_route_memories: list[MemoryItem] = []
+    if completed and not negative_completion and route_memories:
+        stored_route_memories = persist_memories(
+            db,
+            memories=route_memories,
+            source_trip_plan_id=trip_plan_id,
+            episode_id=episode.id,
+        )
+
+    completion_outcome = {
+        "status": "completed" if completed else "not_completed",
+        "rating": rating,
+        "feedback": normalized_feedback[:1000],
+        "route_experience_status": (
+            "validated" if positive_completion else "suppressed" if negative_completion else "candidate"
+        ),
+        "route_memory_ids": [str(item.id) for item in stored_route_memories],
+        "recorded_at": datetime.now(UTC).isoformat(),
+    }
+    merged_outcome = dict(episode.outcome or {})
+    merged_outcome["trip_completion"] = completion_outcome
+    update_memory_episode_outcome(db, episode=episode, outcome=merged_outcome)
+    episode.status = "completed" if completed else "not_completed"
+    create_memory_event(
+        db,
+        episode_id=episode.id,
+        trip_plan_id=trip_plan_id,
+        event_type="trip_completion_recorded",
+        source="post_trip",
+        polarity="positive" if positive_completion else "negative" if negative_completion else "neutral",
+        payload=completion_outcome,
+        dedupe_key=f"{trip_plan_id}:trip_completion:{completed}:{rating or ''}",
+    )
+    return episode, stored_route_memories
+
+
+def extract_memories_from_feedback(feedback: str, *, rating: int | None = None) -> list[MemoryDraft]:
+    """Turn explicit feedback into promotable preference evidence when a known signal exists."""
+    text = feedback.strip()
+    if not text:
+        return []
+
+    memories: list[MemoryDraft] = []
+    for signal, content, memory_type in _extract_plan_feedback_signals(text):
+        memories.append(
+            MemoryDraft(
+                memory_type=memory_type,
+                content=content,
+                metadata={
+                    "source": "feedback",
+                    "field": "feedback",
+                    "signal": signal,
+                    "explicit_feedback": True,
+                    "rating": rating,
+                },
+                weight=1.0,
+            )
+        )
+    return _select_strong_memories(memories, limit=3)
+
+
+def suppress_memory_and_rebuild_profile(
+    db: Session,
+    *,
+    memory_item_id: uuid.UUID,
+) -> MemoryItem | None:
+    """Soft-delete a user memory and rebuild the derived profile from surviving active evidence."""
+    memory_item = get_memory_item(db, memory_item_id)
+    if memory_item is None:
+        return None
+    if memory_item.memory_type == PROFILE_MEMORY_TYPE:
+        raise ValueError("用户画像是派生数据，请删除其支持证据而不是直接删除画像")
+
+    metadata = dict(memory_item.meta or {})
+    metadata["previous_lifecycle_status"] = memory_item.lifecycle_status
+    metadata["suppression_reason"] = "user_deleted"
+    metadata["suppressed_from"] = "memory_center"
+    memory_item.meta = metadata
+    suppress_memory_item(db, memory_item=memory_item)
+    if memory_item.source_trip_plan_id is not None:
+        episode = get_or_create_memory_episode(db, trip_plan_id=memory_item.source_trip_plan_id)
+        create_memory_event(
+            db,
+            episode_id=episode.id,
+            trip_plan_id=memory_item.source_trip_plan_id,
+            memory_item_id=memory_item.id,
+            event_type="memory_deleted",
+            source="memory_management",
+            payload={
+                "memory_type": memory_item.memory_type,
+                "previous_lifecycle_status": metadata["previous_lifecycle_status"],
+            },
+            polarity="negative",
+            dedupe_key=f"memory:{memory_item.id}:deleted",
+        )
+    rebuild_user_profile_from_active_memories(db)
+    return memory_item
+
+
+def _request_feedback_items(request: TripRequest) -> list[str]:
+    items = [request.user_plan_feedback or "", *(request.accepted_plan_feedbacks or [])]
+    return _unique_texts(items)
 
 
 def build_inferred_preferences(db: Session, *, request: TripRequest, limit: int = 5) -> tuple[str, list[MemoryItem]]:
@@ -171,7 +534,10 @@ def extract_memories_from_plan_preview(
 ) -> list[MemoryDraft]:
     """Extract preference candidates only after the user accepts a Plan Preview draft."""
 
-    feedbacks = [item.strip() for item in (accepted_plan_feedbacks or []) if item and item.strip()]
+    feedbacks = _unique_texts([
+        *_request_feedback_items(request),
+        *(accepted_plan_feedbacks or []),
+    ])
     if not feedbacks and not approved_plan_draft:
         return []
 
@@ -189,6 +555,7 @@ def extract_memories_from_plan_preview(
                     "signal": signal,
                     "feedbacks": feedbacks,
                     "city": request.city,
+                    "explicit_feedback": True,
                 },
                 weight=0.88,
             )
@@ -203,6 +570,7 @@ def extract_memories_from_plan_preview(
                     "source": "plan_preview",
                     "field": "accepted_plan_feedbacks",
                     "city": request.city,
+                    "explicit_feedback": True,
                 },
                 weight=0.65,
             )
@@ -286,18 +654,169 @@ def persist_memories(
     *,
     memories: list[MemoryDraft],
     source_trip_plan_id: uuid.UUID | None = None,
+    episode_id: uuid.UUID | None = None,
 ) -> list[MemoryItem]:
+    """Store immutable evidence memories; promotion is deliberately handled separately."""
     stored_memories: list[MemoryItem] = []
+    episode_scope = _load_episode_scope(db, episode_id=episode_id)
     for memory in memories:
+        prepared = _prepare_memory_draft_for_persistence(
+            memory,
+            episode_id=episode_id,
+            episode_scope=episode_scope,
+        )
+        route_outcome_status = str(prepared.metadata.get("outcome_status") or "")
+        route_validated = prepared.memory_type == "route_experience" and route_outcome_status == "completed_positive"
+        lifecycle_status = MEMORY_ACTIVE if route_validated else MEMORY_CANDIDATE
+        ttl_days = (
+            ROUTE_EXPERIENCE_CANDIDATE_TTL_DAYS
+            if prepared.memory_type == "route_experience"
+            else CANDIDATE_MEMORY_TTL_DAYS
+        )
+        expires_at = None if lifecycle_status == MEMORY_ACTIVE else datetime.now(UTC) + timedelta(days=ttl_days)
+        supporting_episode_ids = _episode_ids_from_metadata(prepared.metadata)
         item = _store_memory(
             db,
-            memory=memory,
+            memory=prepared,
             source_trip_plan_id=source_trip_plan_id,
+            lifecycle_status=lifecycle_status,
+            supporting_episode_ids=supporting_episode_ids,
+            expires_at=expires_at,
         )
-        embedding = embed_text(memory.content)
+        embedding = embed_text(prepared.content)
         upsert_memory_embedding(db, memory_item_id=item.id, embedding=embedding)
+        if episode_id is not None and source_trip_plan_id is not None:
+            create_memory_event(
+                db,
+                episode_id=episode_id,
+                trip_plan_id=source_trip_plan_id,
+                memory_item_id=item.id,
+                event_type="memory_evidence_recorded",
+                source=str(prepared.metadata.get("source") or "memory"),
+                payload={
+                    "memory_type": prepared.memory_type,
+                    "signal": str(prepared.metadata.get("signal") or ""),
+                    "lifecycle_status": lifecycle_status,
+                },
+                dedupe_key=f"memory:{item.id}:evidence",
+            )
         stored_memories.append(item)
     return stored_memories
+
+
+def _prepare_memory_draft_for_persistence(
+    memory: MemoryDraft,
+    *,
+    episode_id: uuid.UUID | None,
+    episode_scope: dict[str, Any],
+) -> MemoryDraft:
+    metadata = dict(memory.metadata or {})
+    metadata["signal"] = _memory_signal(memory.memory_type, memory.content, metadata)
+    if episode_id is not None:
+        metadata["episode_id"] = str(episode_id)
+    existing_scope = metadata.get("scope") if isinstance(metadata.get("scope"), dict) else {}
+    if episode_scope or existing_scope:
+        metadata["scope"] = {**episode_scope, **existing_scope}
+    return MemoryDraft(
+        memory_type=memory.memory_type,
+        content=memory.content,
+        metadata=metadata,
+        weight=memory.weight,
+    )
+
+
+def _load_episode_scope(db: Session, *, episode_id: uuid.UUID | None) -> dict[str, Any]:
+    if episode_id is None:
+        return {}
+    getter = getattr(db, "get", None)
+    if not callable(getter):
+        return {}
+    episode = getter(MemoryEpisode, episode_id)
+    scenario = getattr(episode, "scenario", None)
+    if not isinstance(scenario, dict):
+        return {}
+    keys = (
+        "city",
+        "travel_days",
+        "party_size",
+        "transportation",
+        "accommodation",
+        "max_budget",
+        "budget_per_day",
+        "max_attractions_per_day",
+    )
+    return {key: scenario[key] for key in keys if scenario.get(key) is not None}
+
+
+def _memory_signal(memory_type: str, content: str, metadata: dict[str, Any]) -> str:
+    explicit_signal = str(metadata.get("signal") or "").strip()
+    if explicit_signal:
+        return explicit_signal
+    field = str(metadata.get("field") or "content").strip().lower()
+    normalized = re.sub(r"\s+", " ", content).strip().lower()
+    digest = hashlib.sha256(f"{memory_type}|{field}|{normalized}".encode("utf-8")).hexdigest()[:16]
+    return f"{memory_type}:{field}:{digest}"
+
+
+def _episode_ids_from_metadata(metadata: dict[str, Any]) -> list[str]:
+    episode_id = str(metadata.get("episode_id") or "").strip()
+    return [episode_id] if episode_id else []
+
+
+def _unique_episode_ids(items: list[MemoryItem]) -> list[str]:
+    episode_ids: list[str] = []
+    for item in items:
+        raw_ids = getattr(item, "supporting_episode_ids", None)
+        if isinstance(raw_ids, list):
+            episode_ids.extend(str(value) for value in raw_ids if str(value).strip())
+        metadata = item.meta if isinstance(item.meta, dict) else {}
+        episode_ids.extend(_episode_ids_from_metadata(metadata))
+    return _unique_texts(episode_ids)
+
+
+def _promote_memory_items(db: Session, stored_memories: list[MemoryItem]) -> list[MemoryItem]:
+    """Promote only explicit feedback or evidence observed across independent episodes."""
+    expire_stale_memory_candidates(db)
+    promoted_ids: set[uuid.UUID] = set()
+    now = datetime.now(UTC)
+
+    for memory_item in stored_memories:
+        if memory_item.memory_type in {PROFILE_MEMORY_TYPE, "route_experience"}:
+            continue
+        if memory_item.lifecycle_status != MEMORY_CANDIDATE:
+            continue
+        metadata = memory_item.meta if isinstance(memory_item.meta, dict) else {}
+        signal = str(metadata.get("signal") or "").strip()
+        if not signal:
+            continue
+        peers = list_memory_items_by_signal(
+            db,
+            signal=signal,
+            memory_type=memory_item.memory_type,
+            lifecycle_statuses=[MEMORY_CANDIDATE, MEMORY_ACTIVE],
+        )
+        supporting_episode_ids = _unique_episode_ids(peers)
+        explicit_feedback = bool(metadata.get("explicit_feedback"))
+        if not explicit_feedback and len(supporting_episode_ids) < 2:
+            continue
+
+        for peer in peers:
+            if peer.lifecycle_status in {MEMORY_SUPPRESSED, MEMORY_EXPIRED}:
+                continue
+            peer.lifecycle_status = MEMORY_ACTIVE
+            peer.promoted_at = peer.promoted_at or now
+            peer.expires_at = None
+            peer.evidence_count = max(1, len(supporting_episode_ids))
+            peer.supporting_episode_ids = supporting_episode_ids
+            if explicit_feedback:
+                peer.last_confirmed_at = now
+            peer_meta = dict(peer.meta or {})
+            peer_meta["lifecycle_reason"] = "explicit_feedback" if explicit_feedback else "repeated_episode"
+            peer.meta = peer_meta
+            promoted_ids.add(peer.id)
+        db.flush()
+
+    return [memory_item for memory_item in stored_memories if memory_item.id in promoted_ids]
 
 
 def update_user_profile_from_memories(
@@ -305,24 +824,91 @@ def update_user_profile_from_memories(
     *,
     memories: list[MemoryDraft],
     source_trip_plan_id: uuid.UUID | None = None,
+    stored_memories: list[MemoryItem] | None = None,
 ) -> MemoryItem | None:
-    """Update the single dynamic profile after evidence memories are accepted."""
-
+    """Update the profile only from promoted evidence, unless called in legacy compatibility mode."""
     candidate_memories = [memory for memory in memories if memory.memory_type != PROFILE_MEMORY_TYPE]
+    if stored_memories is not None:
+        promoted_memories = _promote_memory_items(db, stored_memories)
+        promoted_ids = {memory_item.id for memory_item in promoted_memories}
+        candidate_memories = [
+            memory
+            for memory, stored_memory in zip(memories, stored_memories)
+            if stored_memory.id in promoted_ids and memory.memory_type != PROFILE_MEMORY_TYPE
+        ]
     if not candidate_memories:
         return None
 
     existing_profile = get_user_profile_memory(db)
     profile = _load_profile_payload(existing_profile)
     profile = _merge_profile_with_memory_drafts(profile, candidate_memories)
+    supporting_episode_ids = _unique_texts(
+        [
+            *[str(value) for value in (getattr(existing_profile, "supporting_episode_ids", []) or [])],
+            *[episode_id for memory in candidate_memories for episode_id in _episode_ids_from_metadata(memory.metadata)],
+        ]
+    )
+    profile["supporting_episode_ids"] = supporting_episode_ids
+    return _write_user_profile_memory(
+        db,
+        profile=profile,
+        source_trip_plan_id=source_trip_plan_id,
+        existing_profile=existing_profile,
+        supporting_episode_ids=supporting_episode_ids,
+    )
+
+
+def rebuild_user_profile_from_active_memories(db: Session) -> MemoryItem | None:
+    """Recompute the derived profile after a memory is suppressed or deleted."""
+    active_memories = list_recent_memories(
+        db,
+        limit=200,
+        memory_types=MEMORY_RETRIEVAL_TYPES,
+        lifecycle_statuses=[MEMORY_ACTIVE],
+    )
+    existing_profile = get_user_profile_memory(db)
+    if not active_memories and existing_profile is None:
+        return None
+
+    profile = _default_profile_payload()
+    drafts = [
+        MemoryDraft(
+            memory_type=memory_item.memory_type,
+            content=memory_item.content,
+            metadata=dict(memory_item.meta or {}),
+            weight=float(memory_item.weight or 1.0),
+        )
+        for memory_item in reversed(active_memories)
+    ]
+    profile = _merge_profile_with_memory_drafts(profile, drafts)
+    supporting_episode_ids = _unique_episode_ids(active_memories)
+    profile["supporting_episode_ids"] = supporting_episode_ids
+    source_trip_plan_id = active_memories[0].source_trip_plan_id if active_memories else None
+    return _write_user_profile_memory(
+        db,
+        profile=profile,
+        source_trip_plan_id=source_trip_plan_id,
+        existing_profile=existing_profile,
+        supporting_episode_ids=supporting_episode_ids,
+    )
+
+
+def _write_user_profile_memory(
+    db: Session,
+    *,
+    profile: dict[str, Any],
+    source_trip_plan_id: uuid.UUID | None,
+    existing_profile: MemoryItem | None,
+    supporting_episode_ids: list[str],
+) -> MemoryItem:
     content = _render_profile_summary(profile)
     metadata = {
         "source": "profile",
         "signal": PROFILE_SIGNAL,
         "schema_version": PROFILE_SCHEMA_VERSION,
         "profile": profile,
+        "supporting_episode_ids": supporting_episode_ids,
     }
-
     if existing_profile is None:
         profile_item = create_memory_item(
             db,
@@ -331,6 +917,10 @@ def update_user_profile_from_memories(
             source_trip_plan_id=source_trip_plan_id,
             metadata=metadata,
             weight=1.0,
+            lifecycle_status=MEMORY_ACTIVE,
+            supporting_episode_ids=supporting_episode_ids,
+            evidence_count=max(1, len(supporting_episode_ids)),
+            last_confirmed_at=datetime.now(UTC) if supporting_episode_ids else None,
         )
     else:
         profile_item = update_memory_item(
@@ -340,14 +930,23 @@ def update_user_profile_from_memories(
             metadata=metadata,
             source_trip_plan_id=source_trip_plan_id,
             weight=1.0,
+            lifecycle_status=MEMORY_ACTIVE,
+            supporting_episode_ids=supporting_episode_ids,
+            evidence_count=max(1, len(supporting_episode_ids)),
+            last_confirmed_at=datetime.now(UTC) if supporting_episode_ids else None,
         )
-
     upsert_memory_embedding(db, memory_item_id=profile_item.id, embedding=embed_text(content))
     return profile_item
 
-
 def retrieve_relevant_memories(db: Session, *, request: TripRequest, limit: int = 5) -> list[MemoryItem]:
-    recent_candidates = list_recent_memories(db, limit=limit + 1, memory_types=MEMORY_RETRIEVAL_TYPES)
+    """Retrieve only active, non-expired behavioral evidence for the Memory Curator."""
+    expire_stale_memory_candidates(db)
+    recent_candidates = list_recent_memories(
+        db,
+        limit=limit + 1,
+        memory_types=MEMORY_RETRIEVAL_TYPES,
+        lifecycle_statuses=[MEMORY_ACTIVE],
+    )
     if len(recent_candidates) <= limit:
         mark_memories_used(db, recent_candidates)
         return recent_candidates
@@ -358,12 +957,17 @@ def retrieve_relevant_memories(db: Session, *, request: TripRequest, limit: int 
         query_embedding=query_embedding,
         limit=limit,
         memory_types=MEMORY_RETRIEVAL_TYPES,
+        lifecycle_statuses=[MEMORY_ACTIVE],
     )
     if not memories:
-        memories = list_recent_memories(db, limit=limit, memory_types=MEMORY_RETRIEVAL_TYPES)
+        memories = list_recent_memories(
+            db,
+            limit=limit,
+            memory_types=MEMORY_RETRIEVAL_TYPES,
+            lifecycle_statuses=[MEMORY_ACTIVE],
+        )
     mark_memories_used(db, memories)
     return memories
-
 
 def summarize_memory_context(profile_memory: MemoryItem | None, memories: list[MemoryItem]) -> str:
     sections: list[str] = []
@@ -463,6 +1067,18 @@ def _embedding_dimensions(settings: Any) -> int:
     return dimensions if dimensions > 0 else DEFAULT_EMBEDDING_DIMENSIONS
 
 
+def _unique_texts(items: list[str]) -> list[str]:
+    unique: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        normalized = str(item).strip()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        unique.append(normalized)
+    return unique
+
+
 def _deduplicate_memories(memories: list[MemoryDraft]) -> list[MemoryDraft]:
     unique: list[MemoryDraft] = []
     seen: set[tuple[str, str]] = set()
@@ -489,9 +1105,9 @@ def _default_profile_payload() -> dict[str, Any]:
         "interests": [],
         "dislikes": [],
         "constraints": [],
+        "supporting_episode_ids": [],
         "updated_at": None,
     }
-
 
 def _load_profile_payload(profile_memory: MemoryItem | None) -> dict[str, Any]:
     if profile_memory is None or not isinstance(profile_memory.meta, dict):
@@ -514,6 +1130,7 @@ def _merge_profile_with_memory_drafts(profile: dict[str, Any], memories: list[Me
         content = memory.content
         metadata = memory.metadata or {}
         signal = str(metadata.get("signal") or "")
+        _extend_unique(next_profile["supporting_episode_ids"], _episode_ids_from_metadata(metadata))
 
         if memory.memory_type == "preference":
             _extend_unique(next_profile["interests"], _extract_interest_terms(memory))
@@ -563,12 +1180,11 @@ def _load_profile_payload_like(payload: dict[str, Any]) -> dict[str, Any]:
                 "confidence": float(value.get("confidence") or 0.0),
                 "evidence": list(value.get("evidence") or []),
             }
-    for key in ("interests", "dislikes", "constraints"):
+    for key in ("interests", "dislikes", "constraints", "supporting_episode_ids"):
         value = payload.get(key)
         profile[key] = list(value or []) if isinstance(value, list) else []
     profile["updated_at"] = payload.get("updated_at")
     return profile
-
 
 def _set_profile_axis(profile: dict[str, Any], axis: str, value: str, confidence_delta: float, evidence: str) -> None:
     current = profile.get(axis)
@@ -685,9 +1301,10 @@ def _store_memory(
     *,
     memory: MemoryDraft,
     source_trip_plan_id: uuid.UUID | None,
+    lifecycle_status: str,
+    supporting_episode_ids: list[str],
+    expires_at: datetime | None,
 ) -> MemoryItem:
-    signal = memory.metadata.get("signal")
-    source = memory.metadata.get("source")
     if memory.memory_type == "route_experience":
         card_id = str(memory.metadata.get("card_id") or "")
         schema_version = int(memory.metadata.get("schema_version") or 1)
@@ -698,6 +1315,17 @@ def _store_memory(
                 schema_version=schema_version,
             )
             if existing_memory is not None:
+                if lifecycle_status == MEMORY_CANDIDATE and existing_memory.lifecycle_status in {
+                    MEMORY_ACTIVE,
+                    MEMORY_SUPPRESSED,
+                }:
+                    return existing_memory
+                merged_episode_ids = _unique_texts(
+                    [
+                        *[str(value) for value in (existing_memory.supporting_episode_ids or [])],
+                        *supporting_episode_ids,
+                    ]
+                )
                 return update_memory_item(
                     db,
                     memory_item=existing_memory,
@@ -705,23 +1333,10 @@ def _store_memory(
                     metadata=memory.metadata,
                     source_trip_plan_id=source_trip_plan_id,
                     weight=memory.weight,
+                    lifecycle_status=lifecycle_status,
+                    supporting_episode_ids=merged_episode_ids,
+                    evidence_count=max(1, len(merged_episode_ids)),
                 )
-
-    if source == "edit" and signal:
-        existing_memory = get_latest_memory_by_signal(
-            db,
-            signal=signal,
-            memory_type=memory.memory_type,
-        )
-        if existing_memory is not None:
-            return update_memory_item(
-                db,
-                memory_item=existing_memory,
-                content=memory.content,
-                metadata=memory.metadata,
-                source_trip_plan_id=source_trip_plan_id,
-                weight=memory.weight,
-            )
 
     return create_memory_item(
         db,
@@ -730,8 +1345,10 @@ def _store_memory(
         source_trip_plan_id=source_trip_plan_id,
         metadata=memory.metadata,
         weight=memory.weight,
+        lifecycle_status=lifecycle_status,
+        supporting_episode_ids=supporting_episode_ids,
+        expires_at=expires_at,
     )
-
 
 def _build_attraction_preference_memory(previous_plan: TripPlan, updated_plan: TripPlan) -> MemoryDraft | None:
     previous_tags = _count_attraction_tags(previous_plan)

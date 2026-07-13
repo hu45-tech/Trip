@@ -1,5 +1,6 @@
-﻿"""旅行规划相关的数据模型定义。"""
+"""旅行规划相关的数据模型定义。"""
 
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator
@@ -241,6 +242,94 @@ class TripPlanResponse(BaseModel):
 class TripPlanUpdateRequest(BaseModel):
     data: TripPlan = Field(..., description="更新后的完整旅行计划")
     note: Optional[str] = Field(default=None, description="可选的更新备注")
+
+
+class TripPlanFeedbackRequest(BaseModel):
+    feedback: str = Field(..., min_length=1, max_length=1000, description="用户对本次行程的明确反馈")
+    rating: Optional[int] = Field(default=None, ge=1, le=5, description="可选满意度评分")
+
+
+class TripCompletionRequest(BaseModel):
+    completed: bool = Field(..., description="用户是否实际完成了本次旅行")
+    rating: Optional[int] = Field(default=None, ge=1, le=5, description="完成旅行后的实际体验评分")
+    feedback: Optional[str] = Field(default=None, max_length=1000, description="可选的实际旅行反馈或未成行原因")
+
+
+class MemoryOperationResponse(BaseModel):
+    success: bool = Field(..., description="是否成功")
+    message: str = Field(default="", description="操作结果")
+    memory_id: Optional[str] = Field(default=None, description="涉及的记忆 ID")
+    lifecycle_status: Optional[str] = Field(default=None, description="记忆生命周期状态")
+
+
+class MemoryCorrectionRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=1000, description="用户修正后的记忆内容")
+    scope: Optional[str] = Field(default=None, max_length=100, description="修正内容的适用场景")
+
+
+class MemoryEvidenceView(BaseModel):
+    episode_id: str
+    trip_plan_id: str
+    city: str = ""
+    occurred_at: datetime
+    reason: str
+
+
+class MemoryTimelineEventView(BaseModel):
+    event_id: str
+    event_type: str
+    label: str
+    source: str
+    polarity: str
+    occurred_at: datetime
+
+
+class UserMemoryView(BaseModel):
+    id: str
+    category: str
+    category_label: str
+    memory_type: str
+    content: str
+    lifecycle_status: str
+    status_label: str
+    evidence_count: int = 1
+    confidence_label: str
+    source_label: str
+    scope_label: str = "所有旅行"
+    created_at: datetime
+    last_confirmed_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    can_confirm: bool = False
+    can_correct: bool = True
+    can_delete: bool = True
+    can_restore: bool = False
+    evidence: List[MemoryEvidenceView] = Field(default_factory=list)
+
+
+class MemoryDetailView(UserMemoryView):
+    timeline: List[MemoryTimelineEventView] = Field(default_factory=list)
+
+
+class MemoryOverviewData(BaseModel):
+    profile_summary: str = ""
+    profile_updated_at: Optional[datetime] = None
+    counts: Dict[str, int] = Field(default_factory=dict)
+
+
+class MemoryOverviewResponse(BaseModel):
+    success: bool = True
+    data: MemoryOverviewData
+
+
+class MemoryListResponse(BaseModel):
+    success: bool = True
+    total: int = 0
+    items: List[UserMemoryView] = Field(default_factory=list)
+
+
+class MemoryDetailResponse(BaseModel):
+    success: bool = True
+    data: MemoryDetailView
 
 
 class POIInfo(BaseModel):

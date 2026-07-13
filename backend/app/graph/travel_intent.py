@@ -59,6 +59,9 @@ def _memory_text(memory_context: dict[str, Any] | None) -> str:
         return ""
     parts = [
         memory_context.get("prompt_summary"),
+        memory_context.get("hard_constraints"),
+        memory_context.get("soft_preferences"),
+        memory_context.get("contextual_experiences"),
         memory_context.get("selected_memories"),
         memory_context.get("weight_adjustments"),
     ]
@@ -187,6 +190,21 @@ def _derive_dining(current_text: str, party_type: str, budget_posture: str) -> t
     return "unknown", signals
 
 
+def _curated_memory_strings(memory_context: dict[str, Any] | None, key: str) -> list[str]:
+    if not isinstance(memory_context, dict):
+        return []
+    values = memory_context.get(key)
+    if not isinstance(values, list):
+        return []
+    return [str(value).strip() for value in values if str(value).strip()]
+
+
+def _append_unique(items: list[str], values: list[str]) -> None:
+    for value in values:
+        if value not in items:
+            items.append(value)
+
+
 def build_travel_intent_profile(request: Any, memory_context: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build the single derived travel-intent profile shared by actor prompts."""
 
@@ -202,6 +220,8 @@ def build_travel_intent_profile(request: Any, memory_context: dict[str, Any] | N
     rhythm, rhythm_signals = _derive_rhythm(current_text, party_type, pace)
     dining, dining_signals = _derive_dining(current_text, party_type, budget_posture)
 
+    curated_hard_constraints = _curated_memory_strings(memory_context, "hard_constraints")
+    curated_soft_preferences = _curated_memory_strings(memory_context, "soft_preferences")
     hard_constraints: list[str] = []
     party_size = max(1, int(getattr(request, "party_size", 1) or 1))
     hard_constraints.append(f"party_size={party_size}")
@@ -217,6 +237,7 @@ def build_travel_intent_profile(request: Any, memory_context: dict[str, Any] | N
         hard_constraints.append(f"max_attractions_per_day={int(request.max_attractions_per_day)}")
     if hotel_floor == "none":
         hard_constraints.append("no_overnight_hotel_required")
+    _append_unique(hard_constraints, curated_hard_constraints)
 
     soft_preferences = [
         f"party_type={party_type}",
@@ -227,6 +248,7 @@ def build_travel_intent_profile(request: Any, memory_context: dict[str, Any] | N
         f"rhythm_preference={rhythm}",
         f"dining_preference={dining}",
     ]
+    _append_unique(soft_preferences, curated_soft_preferences)
     signals = [
         *party_signals,
         *budget_signals,
@@ -234,6 +256,8 @@ def build_travel_intent_profile(request: Any, memory_context: dict[str, Any] | N
         *hotel_signals,
         *rhythm_signals,
         *dining_signals,
+        f"memory_curator:hard={len(curated_hard_constraints)}",
+        f"memory_curator:soft={len(curated_soft_preferences)}",
     ]
     reason = (
         "Derived from current request fields first; curated memory is used only as supporting context. "

@@ -49,7 +49,7 @@ class TripMemoryBackgroundTests(unittest.TestCase):
         )
         persist_calls = []
 
-        def fake_persist(session, *, memories, source_trip_plan_id):
+        def fake_persist(session, *, memories, source_trip_plan_id, episode_id=None):
             persist_calls.append(
                 {
                     "session": session,
@@ -98,7 +98,7 @@ class TripMemoryBackgroundTests(unittest.TestCase):
         ]
         persist_calls = []
 
-        def fake_persist(session, *, memories, source_trip_plan_id):
+        def fake_persist(session, *, memories, source_trip_plan_id, episode_id=None):
             persist_calls.append(list(memories))
             return list(memories)
 

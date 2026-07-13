@@ -185,6 +185,24 @@ export interface TripPlanUpdateRequest {
   note?: string
 }
 
+export interface TripPlanFeedbackRequest {
+  feedback: string
+  rating?: number
+}
+
+export interface TripCompletionRequest {
+  completed: boolean
+  rating?: number
+  feedback?: string
+}
+
+export interface MemoryOperationResponse {
+  success: boolean
+  message: string
+  memory_id?: string
+  lifecycle_status?: string
+}
+
 export interface PlanDraft {
   request_summary: string
   assumptions: string[]
@@ -207,3 +225,75 @@ export interface PlanPreviewResponse {
   data: PlanDraft
 }
 
+export type MemoryLifecycleStatus = 'candidate' | 'active' | 'suppressed' | 'expired'
+export type MemoryCategory = 'hard_constraint' | 'soft_preference' | 'contextual_experience'
+
+export interface MemoryEvidence {
+  episode_id: string
+  trip_plan_id: string
+  city: string
+  occurred_at: string
+  reason: string
+}
+
+export interface MemoryTimelineEvent {
+  event_id: string
+  event_type: string
+  label: string
+  source: string
+  polarity: string
+  occurred_at: string
+}
+
+export interface UserMemory {
+  id: string
+  category: MemoryCategory
+  category_label: string
+  memory_type: string
+  content: string
+  lifecycle_status: MemoryLifecycleStatus
+  status_label: string
+  evidence_count: number
+  confidence_label: string
+  source_label: string
+  scope_label: string
+  created_at: string
+  last_confirmed_at?: string
+  expires_at?: string
+  can_confirm: boolean
+  can_correct: boolean
+  can_delete: boolean
+  can_restore: boolean
+  evidence: MemoryEvidence[]
+}
+
+export interface MemoryDetail extends UserMemory {
+  timeline: MemoryTimelineEvent[]
+}
+
+export interface MemoryOverview {
+  profile_summary: string
+  profile_updated_at?: string
+  counts: Record<string, number>
+}
+
+export interface MemoryOverviewResponse {
+  success: boolean
+  data: MemoryOverview
+}
+
+export interface MemoryListResponse {
+  success: boolean
+  total: number
+  items: UserMemory[]
+}
+
+export interface MemoryDetailResponse {
+  success: boolean
+  data: MemoryDetail
+}
+
+export interface MemoryCorrectionRequest {
+  content: string
+  scope?: string
+}
